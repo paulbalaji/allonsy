@@ -490,17 +490,43 @@ static gboolean decide_policy(WebKitWebView *view, WebKitPolicyDecision *decisio
 
 static gint smoke_status = 1;
 
+static gboolean finish_xembed_smoke(gpointer context) {
+    Host *host = context;
+    GtkWidget *window = GTK_WIDGET(host->window);
+    if (host->in_tray && !gtk_widget_get_visible(window)) {
+        g_signal_emit_by_name(host->legacy_tray, "activate");
+        if (!host->in_tray && gtk_widget_get_visible(window)) {
+            g_print("XEmbed tray registered, hid the window and restored it\n");
+            smoke_status = 0;
+        }
+    }
+    if (smoke_status != 0) g_printerr("XEmbed tray failed to hide or restore the window\n");
+    gtk_main_quit();
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean test_xembed_tray(void) {
+    return g_strcmp0(g_getenv("ALLONSY_TEST_XEMBED_TRAY"), "1") == 0;
+}
+
 static void smoke_replied(GObject *source, GAsyncResult *result, gpointer context) {
-    (void)context;
     g_autoptr(GError) error = NULL;
     g_autoptr(JSCValue) value = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(source), result, &error);
-    if (value && jsc_value_to_boolean(value)) smoke_status = 0;
-    else g_printerr("Desktop smoke test failed: %s\n", error ? error->message : "UI or engine is missing");
+    if (!value || !jsc_value_to_boolean(value)) {
+        g_printerr("Desktop smoke test failed: %s\n", error ? error->message : "UI or engine is missing");
+    } else if (test_xembed_tray()) {
+        Host *host = context;
+        if (host->legacy_tray && !host->indicator_connected && tray_is_available(host) && host->close_to_tray) {
+            gtk_window_close(host->window);
+            g_idle_add(finish_xembed_smoke, host);
+            return;
+        }
+        g_printerr("The close-to-tray preference needs a registered XEmbed icon\n");
+    } else smoke_status = 0;
     gtk_main_quit();
 }
 
 static void smoke_load(WebKitWebView *view, WebKitLoadEvent event, gpointer context) {
-    (void)context;
     if (event != WEBKIT_LOAD_FINISHED) return;
     const gboolean test_playback = g_strcmp0(g_getenv("ALLONSY_TEST_PLAYBACK"), "1") == 0;
     const char *bridge_check = "const bridge = window.webkit.messageHandlers.allonsy;"
@@ -531,8 +557,19 @@ static void smoke_load(WebKitWebView *view, WebKitLoadEvent event, gpointer cont
         "  if (await fetch(endpoint, {cache: 'no-store'}).then(() => false, () => true)) return true;"
         "}"
         "throw new Error('Playback worker stayed active after close');";
-    g_autofree char *script = g_strconcat(bridge_check, test_playback ? playback_check : "return true;", NULL);
-    webkit_web_view_call_async_javascript_function(view, script, -1, NULL, NULL, NULL, NULL, smoke_replied, NULL);
+    const char *tray_check = "for (let attempt = 0; attempt < 50; attempt++) {"
+        "  const state = await bridge.postMessage({ op: 'tray_get' });"
+        "  if (state.ok && state.data.available) {"
+        "    const enabled = await bridge.postMessage({ op: 'tray_set', enabled: true });"
+        "    if (!enabled.ok || !enabled.data.available || !enabled.data.enabled) throw new Error('Close-to-tray was not enabled');"
+        "    return true;"
+        "  }"
+        "  await new Promise(resolve => setTimeout(resolve, 100));"
+        "}"
+        "throw new Error('No tray registered within five seconds');";
+    const char *extra_check = test_xembed_tray() ? tray_check : test_playback ? playback_check : "return true;";
+    g_autofree char *script = g_strconcat(bridge_check, extra_check, NULL);
+    webkit_web_view_call_async_javascript_function(view, script, -1, NULL, NULL, NULL, NULL, smoke_replied, context);
 }
 
 static void close_window(GtkWidget *widget, gpointer context) {
@@ -567,7 +604,7 @@ int main(int argc, char **argv) {
     g_signal_connect(web, "decide-policy", G_CALLBACK(decide_policy), NULL);
     g_signal_connect(window, "destroy", G_CALLBACK(close_window), NULL);
     g_signal_connect(window, "delete-event", G_CALLBACK(handle_window_delete), &host);
-    if (smoke) g_signal_connect(web, "load-changed", G_CALLBACK(smoke_load), NULL);
+    if (smoke) g_signal_connect(web, "load-changed", G_CALLBACK(smoke_load), &host);
     gtk_window_set_title(host.window, "Allonsy");
     gtk_window_set_default_size(host.window, 1090, 750);
     gtk_widget_set_size_request(window, 740, 530);

@@ -51,7 +51,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libwebkit2gtk-4.1-dev gstreamer1.0-plugins-good xvfb xauth ffmpeg
+          sudo apt-get install --no-install-recommends -y libwebkit2gtk-4.1-dev gstreamer1.0-plugins-good xvfb xauth ffmpeg trayer
       - name: Build and test Linux desktop app
         if: runner.os == 'Linux'
         run: |
@@ -59,6 +59,24 @@ jobs:
           zig test -lc src/desktop.zig
           ALLONSY_TEST_FFPROBE=1 python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy/allonsy-engine
           xvfb-run -a python3 tests/player.py zig-out/Allonsy/allonsy-engine zig-out/Allonsy/Allonsy
+      - name: Test Linux XEmbed tray lifecycle
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a bash <<'SCRIPT'
+          set -eu
+          state=$(mktemp -d)
+          trayer --edge top --align right --widthtype request --height 24 &
+          tray_pid=$!
+          cleanup() {
+            kill "$tray_pid" 2>/dev/null || true
+            wait "$tray_pid" 2>/dev/null || true
+            rm -r -- "$state"
+          }
+          trap cleanup EXIT
+          GDK_BACKEND=x11 XDG_STATE_HOME="$state" XDG_CONFIG_HOME="$state" ALLONSY_TEST_XEMBED_TRAY=1 \
+            timeout 30s zig-out/Allonsy/Allonsy --smoke-test
+          test ! -e "$state/allonsy/close-to-tray"
+          SCRIPT
       - name: Package desktop and CLI
         id: package
         shell: bash
