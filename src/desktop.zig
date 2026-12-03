@@ -28,6 +28,7 @@ const Request = struct {
         subscription_remove,
         subscription_run,
         subscription_auto_check,
+        subscription_active,
         convert,
         library_import,
         library_export,
@@ -215,6 +216,10 @@ fn act(app: App, request: Request) !void {
         .subscription_remove => try checkStatus(try app.subscription(.{ .remove = request.name orelse return error.MissingName })),
         .subscription_run => if (try app.subscription(.{ .run = request.name }) != 0) return error.JobFailed,
         .subscription_auto_check => try app.setAutomaticChecks(request.enabled),
+        .subscription_active => try checkStatus(try app.subscription(.{ .active = .{
+            .name = request.name orelse return error.MissingName,
+            .enabled = request.enabled,
+        } })),
         else => unreachable,
     }
 }

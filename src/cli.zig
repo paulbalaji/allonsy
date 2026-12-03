@@ -113,6 +113,7 @@ pub const SubscriptionAction = union(enum) {
     add: struct { name: []const u8, url: []const u8, every_hours: u32, profile: ?[]const u8 },
     run: ?[]const u8,
     remove: []const u8,
+    active: struct { name: []const u8, enabled: bool },
 };
 
 pub const Action = union(enum) {
@@ -165,6 +166,7 @@ const Operation = enum {
     subscription_add,
     subscription_run,
     subscription_remove,
+    subscription_active,
     backup_save,
     backup_restore,
 };
@@ -258,6 +260,7 @@ const subscription_commands = [_]Command{
     .{ .usage = "add NAME URL [--every HOURS] [--profile NAME]", .operation = .subscription_add, .arity = .two, .flags = .subscription },
     .{ .usage = "run [NAME]", .operation = .subscription_run, .arity = .optional },
     .{ .usage = "remove NAME", .operation = .subscription_remove, .arity = .one },
+    .{ .usage = "active NAME on|off", .operation = .subscription_active, .arity = .two },
 };
 const backup_commands = [_]Command{
     .{ .usage = "save FILE", .operation = .backup_save, .arity = .one },
@@ -548,6 +551,10 @@ fn makeAction(
         } } },
         .subscription_run => .{ .subscription = .{ .run = if (args.len == 0) null else args[0] } },
         .subscription_remove => .{ .subscription = .{ .remove = args[0] } },
+        .subscription_active => .{ .subscription = .{ .active = .{
+            .name = args[0],
+            .enabled = if (std.mem.eql(u8, args[1], "on")) true else if (std.mem.eql(u8, args[1], "off")) false else return .{ .invalid = "active expects on or off" },
+        } } },
         .backup_save => .{ .backup = .{ .save = args[0] } },
         .backup_restore => .{ .backup = .{ .restore = args[0] } },
     };

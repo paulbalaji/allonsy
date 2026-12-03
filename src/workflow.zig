@@ -549,7 +549,7 @@ pub const App = struct {
         var data = try self.store.load(self.allocator);
         switch (command) {
             .list => for (data.subscriptions.items) |item| {
-                try self.stdout.print("{s}\tevery {d}h\t{s}\n", .{ item.name, item.every_hours, item.source });
+                try self.stdout.print("{s}\tevery {d}h\t{s}{s}\n", .{ item.name, item.every_hours, item.source, if (item.enabled) "" else "\tpaused" });
             },
             .add => |request| {
                 if (indexOfName(state.Subscription, data.subscriptions.items, request.name) != null) {
@@ -574,6 +574,12 @@ pub const App = struct {
                 _ = data.subscriptions.orderedRemove(index);
                 try self.store.save(data);
             },
+            .active => |request| {
+                const index = indexOfName(state.Subscription, data.subscriptions.items, request.name) orelse
+                    return self.report("Subscription '{s}' does not exist", .{request.name});
+                data.subscriptions.items[index].enabled = request.enabled;
+                try self.store.save(data);
+            },
             .run => unreachable,
         }
         return 0;
@@ -592,9 +598,10 @@ pub const App = struct {
         defer guard.close();
         var data = try self.store.load(self.allocator);
         if (name) |selected| {
-            if (indexOfName(state.Subscription, data.subscriptions.items, selected) == null) {
+            const index = indexOfName(state.Subscription, data.subscriptions.items, selected) orelse
                 return self.report("Subscription '{s}' does not exist", .{selected});
-            }
+            if (!data.subscriptions.items[index].enabled)
+                return self.report("Enable checks for subscription '{s}' first", .{selected});
         }
         const now = std.time.timestamp();
         var ids: std.ArrayList(u64) = .empty;
@@ -607,7 +614,7 @@ pub const App = struct {
         for (data.subscriptions.items) |*entry| {
             if (name) |selected| {
                 if (!eq(u8, entry.name, selected)) continue;
-            }
+            } else if (!entry.enabled) continue;
 
             const archive = try self.subscriptionArchive(entry.*);
             const previous = findSubscriptionJob(data.jobs.items, archive);
@@ -825,28 +832,43 @@ pub const App = struct {
             }
         }
         for (payload.subscriptions) |saved| {
-            const entry = saved.subscription;
+            var entry = saved.subscription;
             if (entry.name.len == 0 or entry.source.len == 0 or entry.every_hours == 0 or
                 indexOfName(state.Subscription, data.subscriptions.items, entry.name) != null) continue;
             if (entry.profile) |name| {
                 if (indexOfName(state.Profile, data.profiles.items, name) == null) continue;
             }
-            if (saved.archive) |contents| {
-                const path = try self.subscriptionArchive(entry);
-                const archive = fs.createFileAbsolute(path, .{ .exclusive = true, .mode = 0o600 }) catch |err| switch (err) {
-                    error.PathAlreadyExists => null,
-                    else => return err,
-                };
-                if (archive) |file| {
-                    errdefer fs.deleteFileAbsolute(path) catch {};
-                    defer file.close();
-                    try file.writeAll(contents);
-                    try file.sync();
-                }
-            }
+            entry.enabled = false;
             try data.subscriptions.append(self.allocator, entry);
         }
         try self.store.save(data);
+        // Keep sources paused until the user enables them. With state saved first,
+        // a failed archive write can be retried without leaving orphan archives.
+        for (payload.subscriptions) |saved| {
+            const contents = saved.archive orelse continue;
+            const index = indexOfName(state.Subscription, data.subscriptions.items, saved.subscription.name) orelse continue;
+            const entry = data.subscriptions.items[index];
+            if (entry.enabled or !eq(u8, entry.source, saved.subscription.source)) continue;
+            try self.restoreArchive(entry, contents);
+        }
+    }
+
+    fn restoreArchive(self: App, subscription_entry: state.Subscription, contents: []const u8) !void {
+        const archive = try self.subscriptionArchive(subscription_entry);
+        const filename = fs.path.basename(archive);
+        if (self.store.directory.statFile(filename)) |_| {
+            return;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        var buffer: [4096]u8 = undefined;
+        var output = try self.store.directory.atomicFile(filename, .{ .mode = 0o600, .write_buffer = &buffer });
+        defer output.deinit();
+        try output.file_writer.interface.writeAll(contents);
+        try output.flush();
+        try output.file_writer.file.sync();
+        try output.renameIntoPlace();
     }
 
     fn saveJsonFile(self: App, destination: []const u8, document: anytype) !void {
@@ -953,7 +975,16 @@ fn sourceMatchesProfile(source: []const u8, preset: state.Profile) bool {
     var pattern_buffer: [253]u8 = undefined;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, pattern.scheme) or uri.port != pattern.port or
         !std.ascii.eqlIgnoreCase(host, pattern.getHost(&pattern_buffer) catch return false)) return false;
-    return matchesPathPattern(uriPath(uri), uriPath(pattern));
+    const path = uriPath(uri);
+    if (std.mem.indexOfScalar(u8, path, '\\') != null or
+        std.ascii.indexOfIgnoreCase(path, "%2f") != null or std.ascii.indexOfIgnoreCase(path, "%5c") != null) return false;
+    var components = std.mem.splitScalar(u8, path, '/');
+    while (components.next()) |component| {
+        for ([_][]const u8{ ".", "..", "%2e", ".%2e", "%2e.", "%2e%2e" }) |dot_segment| {
+            if (std.ascii.eqlIgnoreCase(component, dot_segment)) return false;
+        }
+    }
+    return matchesPathPattern(path, uriPath(pattern));
 }
 
 fn matchesPathPattern(path: []const u8, pattern: []const u8) bool {

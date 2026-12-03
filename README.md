@@ -224,9 +224,9 @@ allonsy backup restore allonsy-backup.json
 ```
 
 Backups include profiles, subscriptions and archives, and the library index.
-Restore adds missing profiles, subscriptions, and file entries. Reattach
-local executables after restoring a backup. Keep backup files private if
-your profiles include sign-in settings.
+Restore adds missing profiles, subscriptions, and file entries. Enable
+checks on restored subscriptions and reattach any local executables.
+Keep backup files private if your profiles include sign-in settings.
 
 ## Update
 

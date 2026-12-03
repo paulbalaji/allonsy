@@ -32,6 +32,7 @@ pub const Subscription = struct {
     every_hours: u32 = 24,
     profile: ?[]const u8 = null,
     next_due: i64 = 0,
+    enabled: bool = true,
 };
 
 pub const Media = struct {

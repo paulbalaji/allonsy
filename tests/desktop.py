@@ -1,5 +1,6 @@
 """Verify the desktop engine and CLI use the same state through their entry points."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -70,10 +71,11 @@ def main():
             "https://media.example.com/series/one",
             "https://media.example.com/other",
             "https://media.example.com@other.example.com/series/one",
+            "https://media.example.com/series/%2e%2e/other",
         ])
         assert specific["ok"]
-        current = [view["job"] for view in request("snapshot")["data"]["jobs"]][-3:]
-        assert [job["options"]["container"] for job in current] == ["mp4", "webm", None]
+        current = [view["job"] for view in request("snapshot")["data"]["jobs"]][-4:]
+        assert [job["options"]["container"] for job in current] == ["mp4", "webm", None, "webm"]
         assert request("profile_remove", name="Path profile")["ok"]
         assert request("profile_remove", name="Host profile")["ok"]
 
@@ -123,16 +125,34 @@ def main():
         assert json.loads(exported.read_text(encoding="utf-8")) == json.loads(run_cli("library", "export"))
         assert not request("library_export", output=str(exported))["ok"]
         backup = Path(directory) / "backup.json"
+        archive_name = "archive-" + hashlib.sha256(b"Videos\0https://example.com/feed").hexdigest() + ".txt"
+        (Path(directory) / "allonsy" / archive_name).write_text("youtube example-media\n", encoding="utf-8")
         run_cli("backup", "save", str(backup))
         original = env["XDG_STATE_HOME"]
         env["XDG_STATE_HOME"] = str(Path(directory) / "restored")
         assert request("backup_restore", source=str(backup))["ok"]
+        restored_archive = Path(env["XDG_STATE_HOME"]) / "allonsy" / archive_name
+        assert restored_archive.read_text(encoding="utf-8") == "youtube example-media\n"
+        restored_archive.unlink()
         assert request("backup_restore", source=str(backup))["ok"]
+        assert restored_archive.read_text(encoding="utf-8") == "youtube example-media\n"
         restored = request("snapshot")["data"]
         assert [profile["name"] for profile in restored["profiles"]] == ["Music"]
         assert [source["name"] for source in restored["subscriptions"]] == ["Videos"]
+        assert restored["subscriptions"][0]["enabled"] is False
         assert len(restored["media"]) == 1 and restored["media"][0]["tags"] == ["Coast", "field notes"]
         assert restored["media"][0]["notes"] == "Recorded at high tide."
+        env["XDG_STATE_HOME"] = str(Path(directory) / "restore-with-existing-profile")
+        run_cli("profile", "set", "Music", "--before-download", sys.executable)
+        assert request("subscription_auto_check", enabled=True)["ok"]
+        assert request("backup_restore", source=str(backup))["ok"]
+        run_cli("subscription", "run")
+        assert not request("subscription_run", name="Videos")["ok"]
+        safe = request("snapshot")["data"]
+        assert safe["jobs"] == [] and safe["auto_check_subscriptions"] is True
+        assert safe["profiles"][0]["options"]["before_download"]
+        assert request("subscription_active", name="Videos", enabled=True)["ok"]
+        assert request("snapshot")["data"]["subscriptions"][0]["enabled"] is True
         env["XDG_STATE_HOME"] = original
         print("Desktop engine and CLI share queue, profiles, subscriptions, and library")
 

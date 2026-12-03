@@ -434,3 +434,24 @@ test("adds, checks, and removes a subscription", async ({ page, desktop }) => {
     { op: "subscription_remove", name: "Weekly picks" },
   ]);
 });
+
+test("requires enabling checks for a restored subscription", async ({ page, desktop }) => {
+  const subscription = { name: "Restored feed", source: "https://media.example.test/feed", every_hours: 12, next_due: 0, enabled: false };
+  desktop.state.auto_check_subscriptions = true;
+  desktop.state.subscriptions = [subscription];
+  desktop.handlers.set("subscription_active", ({ enabled }) => {
+    subscription.enabled = enabled;
+    subscription.next_due = 2_000_000_000;
+  });
+  desktop.handlers.set("subscription_run", () => {});
+  await page.getByRole("button", { name: "Subscriptions" }).click();
+  await expect(page.getByRole("button", { name: "Check now", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Check due sources", exact: true })).toBeDisabled();
+  expect(desktop.calls).toEqual([]);
+  await page.getByRole("button", { name: "Enable checks", exact: true }).click();
+  await page.getByRole("button", { name: "Check now", exact: true }).click();
+  expect(desktop.calls).toEqual([
+    { op: "subscription_active", name: subscription.name, enabled: true },
+    { op: "subscription_run", name: subscription.name },
+  ]);
+});

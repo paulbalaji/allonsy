@@ -133,7 +133,7 @@ function render() {
   const queued = snapshot.jobs.filter(({ job }) => job.status === "queued").length;
   $("#run-queue").disabled = busy || queued === 0;
   $("#retry-failed").disabled = !snapshot.jobs.some(({ job }) => job.status === "failed");
-  $("#run-due").disabled = busy || snapshot.subscriptions.length === 0;
+  $("#run-due").disabled = busy || !snapshot.subscriptions.some(source => source.enabled !== false);
   $("#automatic-checks").checked = !!snapshot.auto_check_subscriptions;
   $("#queue-count").textContent = snapshot.jobs.length ? `${queued} queued · ${snapshot.jobs.length} total` : "No downloads yet";
   $("#default-destination").textContent = compactPath(snapshot.destination);
@@ -211,10 +211,14 @@ function render() {
   rows("#profile-list", profiles, "Save a profile to reuse your download settings.");
 
   const subscriptions = snapshot.subscriptions.map(subscription => {
-    const next = subscription.next_due > 0 ? ` · Next check ${new Date(subscription.next_due * 1000).toLocaleString()}` : " · Ready to check";
+    const next = subscription.enabled === false ? " · Checks paused" : subscription.next_due > 0
+      ? ` · Next check ${new Date(subscription.next_due * 1000).toLocaleString()}` : " · Ready to check";
     const label = `${subscription.source} · Every ${subscription.every_hours}h${next}`;
     const item = row(subscription.name, label);
-    item.actions.append(button("Check now", () => run("subscription_run", { name: subscription.name }), { disabled: busy, key: `check-${subscription.name}` }),
+    item.actions.append(button("Check now", () => run("subscription_run", { name: subscription.name }), { disabled: busy || subscription.enabled === false, key: `check-${subscription.name}` }),
+      button(subscription.enabled === false ? "Enable checks" : "Pause checks", () => command("subscription_active", {
+        name: subscription.name, enabled: subscription.enabled === false,
+      }), { key: `active-${subscription.name}` }),
       button("Remove", () => command("subscription_remove", { name: subscription.name }, "Subscription removed."), { key: `remove-sub-${subscription.name}` }));
     return item.item;
   });
@@ -894,7 +898,7 @@ async function checkForUpdates() {
   await refresh();
   const now = Date.now();
   if (snapshot.auto_check_subscriptions && !snapshot.worker_active && !running && now >= nextAutomaticCheck &&
-      snapshot.subscriptions.some(source => source.next_due <= now / 1000)) {
+      snapshot.subscriptions.some(source => source.enabled !== false && source.next_due <= now / 1000)) {
     nextAutomaticCheck = now + 60_000;
     await run("subscription_run", {});
   }
