@@ -3,6 +3,7 @@
 Download the best available video and audio and save the original streams as
 MKV. The macOS app and Zig CLI share one queue, library, and set of download
 profiles. Allonsy uses FFmpeg and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+See the [Allonsy website](https://allonsy.download/) for the desktop and CLI walkthrough.
 
 [![Allonsy Downloads view with a queued job, a retryable failure, and completed files](docs/downloads.png)](#quick-start)
 
