@@ -55,11 +55,37 @@
         reply(nil, @"Invalid desktop request.");
         return;
     }
+    if ([message.body[@"op"] isEqual:@"clipboard_available"]) {
+        NSArray<NSPasteboardType> *types = NSPasteboard.generalPasteboard.types;
+        reply(@{@"ok": @YES, @"data": @([types containsObject:NSPasteboardTypeURL] ||
+            [types containsObject:NSPasteboardTypeString])}, nil);
+        return;
+    }
+    if ([message.body[@"op"] isEqual:@"paste_links"]) {
+        NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+        NSString *text = [pasteboard stringForType:NSPasteboardTypeString] ?: [pasteboard stringForType:NSPasteboardTypeURL];
+        if (text.length > 48 * 1024) {
+            reply(@{@"ok": @NO, @"message": @"Paste a smaller batch of links."}, nil);
+        } else {
+            reply(@{@"ok": @YES, @"data": text ?: @""}, nil);
+        }
+        return;
+    }
     if ([message.body[@"op"] isEqual:@"choose_directory"]) {
         NSOpenPanel *panel = NSOpenPanel.openPanel;
         panel.canChooseDirectories = YES;
         panel.canChooseFiles = NO;
         panel.canCreateDirectories = YES;
+        [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+            reply(@{@"ok": @YES, @"data": result == NSModalResponseOK ? panel.URL.path : NSNull.null}, nil);
+        }];
+        return;
+    }
+    if ([message.body[@"op"] isEqual:@"save_file"]) {
+        NSSavePanel *panel = NSSavePanel.savePanel;
+        panel.canCreateDirectories = YES;
+        id name = message.body[@"name"];
+        if ([name isKindOfClass:NSString.class]) panel.nameFieldStringValue = [name lastPathComponent];
         [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
             reply(@{@"ok": @YES, @"data": result == NSModalResponseOK ? panel.URL.path : NSNull.null}, nil);
         }];

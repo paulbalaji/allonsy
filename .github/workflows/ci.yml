@@ -39,6 +39,18 @@ jobs:
           bash desktop/build.sh
           zig test -target native-macos.11.0 -lc src/desktop.zig
           python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy.app/Contents/MacOS/allonsy-engine
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libwebkit2gtk-4.1-dev xvfb xauth
+      - name: Build and test Linux desktop app
+        if: runner.os == 'Linux'
+        run: |
+          bash desktop/build.sh
+          zig test -lc src/desktop.zig
+          python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy/allonsy-engine
+          XDG_STATE_HOME="$(mktemp -d)" timeout 30s xvfb-run -a zig-out/Allonsy/Allonsy --smoke-test
 
   desktop-ui:
     runs-on: ubuntu-24.04

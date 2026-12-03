@@ -6,7 +6,7 @@ const state_file = "state.json";
 const state_lock = "state.lock";
 const runner_lock = "runner.lock";
 
-pub const Status = enum { queued, running, complete, failed };
+pub const Status = enum { queued, running, complete, failed, paused, cancelled };
 
 pub const Job = struct {
     id: u64,
@@ -14,6 +14,8 @@ pub const Job = struct {
     options: download.Options,
     status: Status = .queued,
     exit_code: ?u8 = null,
+    attempt: u64 = 0,
+    interruption: ?download.Interruption = null,
 };
 
 pub const Profile = struct {
@@ -40,6 +42,7 @@ pub const State = struct {
     jobs: std.ArrayListUnmanaged(Job) = .empty,
     profiles: std.ArrayListUnmanaged(Profile) = .empty,
     subscriptions: std.ArrayListUnmanaged(Subscription) = .empty,
+    auto_check_subscriptions: bool = false,
     media: std.ArrayListUnmanaged(Media) = .empty,
 
     pub fn allocateId(self: *State) !u64 {
@@ -55,6 +58,7 @@ const Document = struct {
     jobs: []Job = &.{},
     profiles: []Profile = &.{},
     subscriptions: []Subscription = &.{},
+    auto_check_subscriptions: bool = false,
     media: []Media = &.{},
 
     fn validate(self: Document) !void {
@@ -75,6 +79,7 @@ const Document = struct {
             .jobs = .fromOwnedSlice(self.jobs),
             .profiles = .fromOwnedSlice(self.profiles),
             .subscriptions = .fromOwnedSlice(self.subscriptions),
+            .auto_check_subscriptions = self.auto_check_subscriptions,
             .media = .fromOwnedSlice(self.media),
         };
     }
@@ -150,6 +155,7 @@ pub const Store = struct {
             .jobs = state.jobs.items,
             .profiles = state.profiles.items,
             .subscriptions = state.subscriptions.items,
+            .auto_check_subscriptions = state.auto_check_subscriptions,
             .media = state.media.items,
         };
         try document.validate();

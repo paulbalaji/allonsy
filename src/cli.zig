@@ -20,7 +20,10 @@ const download_options_help =
     \\  --auto-subs               Also save automatically generated subtitles.
     \\  --thumbnail               Save the thumbnail alongside the media.
     \\  --info-json               Save the available video metadata as JSON.
-    \\  --section START-END       Download a time range (for example, 00:15-01:05).
+    \\  --section START-END       Download a time range. Repeat for multiple clips.
+    \\  --filename TEMPLATE       Customize the output filename, ending in .%(ext)s.
+    \\  --cookies-file FILE       Use a Netscape cookie jar.
+    \\  --cookies-from-browser BROWSER[:PROFILE]  Use cookies from a local browser.
     \\  --rate-limit RATE         Limit download speed (for example, 2M).
     \\
     \\Use --option=VALUE when a value begins with a dash.
@@ -71,6 +74,9 @@ pub const QueueAction = union(enum) {
     list,
     run: ?u64,
     retry: u64,
+    pause: u64,
+    resume_job: u64,
+    cancel: u64,
     remove: u64,
     log: u64,
 };
@@ -120,6 +126,9 @@ const Operation = enum {
     queue_add,
     queue_run,
     queue_retry,
+    queue_pause,
+    queue_resume,
+    queue_cancel,
     queue_remove,
     queue_log,
     library_list,
@@ -196,6 +205,9 @@ const queue_commands = [_]Command{
     .{ .usage = "add [OPTIONS] SOURCE...", .operation = .queue_add, .arity = .one_or_more, .flags = .download },
     .{ .usage = "run [ID]", .operation = .queue_run, .arity = .optional },
     .{ .usage = "retry ID", .operation = .queue_retry, .arity = .one },
+    .{ .usage = "pause ID", .operation = .queue_pause, .arity = .one },
+    .{ .usage = "resume ID", .operation = .queue_resume, .arity = .one },
+    .{ .usage = "cancel ID", .operation = .queue_cancel, .arity = .one },
     .{ .usage = "remove ID", .operation = .queue_remove, .arity = .one },
     .{ .usage = "log ID", .operation = .queue_log, .arity = .one },
 };
@@ -262,6 +274,9 @@ const Flag = enum {
     thumbnail,
     info_json,
     section,
+    filename,
+    cookies_file,
+    cookies_browser,
     rate_limit,
     every,
 
@@ -287,6 +302,9 @@ const flags = std.StaticStringMap(Flag).initComptime(.{
     .{ "--thumbnail", .thumbnail },
     .{ "--info-json", .info_json },
     .{ "--section", .section },
+    .{ "--filename", .filename },
+    .{ "--cookies-file", .cookies_file },
+    .{ "--cookies-from-browser", .cookies_browser },
     .{ "--rate-limit", .rate_limit },
     .{ "--every", .every },
 });
@@ -329,6 +347,7 @@ fn parseCommand(
     var operands: std.ArrayList([]const u8) = .empty;
     defer operands.deinit(allocator);
     var options: download.Options = .{};
+    var sections: std.ArrayList([]const u8) = .empty;
     var profile: ?[]const u8 = null;
     var every_hours: u32 = 24;
     var parse_options = true;
@@ -383,7 +402,10 @@ fn parseCommand(
             .auto_subs => options.auto_subs = true,
             .thumbnail => options.thumbnail = true,
             .info_json => options.info_json = true,
-            .section => options.section = if (value[0] == '*') value else try std.fmt.allocPrint(allocator, "*{s}", .{value}),
+            .section => try sections.append(allocator, if (value[0] == '*') value else try std.fmt.allocPrint(allocator, "*{s}", .{value})),
+            .filename => options.filename = value,
+            .cookies_file => options.cookies_file = value,
+            .cookies_browser => options.cookies_browser = value,
             .rate_limit => options.rate_limit = value,
             .every => {
                 const hours = parsePositiveInt(value) catch return .{ .invalid = "--every requires a positive number of hours" };
@@ -391,6 +413,8 @@ fn parseCommand(
             },
         }
     }
+
+    if (sections.items.len == 1) options.section = sections.items[0] else options.sections = sections.items;
 
     if (!command.arity.accepts(operands.items.len)) {
         if (group) |tag| {
@@ -425,6 +449,9 @@ fn makeAction(
         .queue_add => .{ .queue = .{ .add = .{ .sources = try operands.toOwnedSlice(allocator), .options = options, .profile = profile } } },
         .queue_run => .{ .queue = .{ .run = if (args.len == 0) null else try parsePositiveInt(args[0]) } },
         .queue_retry => .{ .queue = .{ .retry = try parsePositiveInt(args[0]) } },
+        .queue_pause => .{ .queue = .{ .pause = try parsePositiveInt(args[0]) } },
+        .queue_resume => .{ .queue = .{ .resume_job = try parsePositiveInt(args[0]) } },
+        .queue_cancel => .{ .queue = .{ .cancel = try parsePositiveInt(args[0]) } },
         .queue_remove => .{ .queue = .{ .remove = try parsePositiveInt(args[0]) } },
         .queue_log => .{ .queue = .{ .log = try parsePositiveInt(args[0]) } },
         .library_list => .{ .library = .{ .list = if (args.len == 0) null else args[0] } },

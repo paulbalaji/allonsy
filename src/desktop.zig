@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const download = @import("download.zig");
 const paths = @import("paths.zig");
 const state = @import("state.zig");
@@ -8,9 +9,14 @@ const Request = struct {
     op: enum {
         snapshot,
         inspect,
+        inspect_playlist,
         enqueue,
+        enqueue_batch,
         run,
         retry,
+        pause,
+        resume_job,
+        cancel,
         remove,
         log,
         open,
@@ -20,9 +26,15 @@ const Request = struct {
         subscription_add,
         subscription_remove,
         subscription_run,
+        subscription_auto_check,
+        convert,
     },
     id: ?u64 = null,
+    attempt: ?u64 = null,
     source: ?[]const u8 = null,
+    output: ?[]const u8 = null,
+    enabled: bool = false,
+    sources: []const []const u8 = &.{},
     name: ?[]const u8 = null,
     profile: ?[]const u8 = null,
     every_hours: u32 = 24,
@@ -57,10 +69,16 @@ pub fn main() void {
         const details = std.mem.trim(u8, messages.written(), " \r\n\t");
         const message = if (details.len > 0 and std.unicode.utf8ValidateSlice(details)) details else switch (err) {
             error.MissingSource => "Enter a video URL or YouTube video ID.",
+            error.InvalidBatch => "Paste or drop between 1 and 100 links.",
+            error.InvalidFilenameTemplate => "Enter a filename template ending in .%(ext)s. Set the folder separately.",
+            error.MissingClipInTemplate => "Include %(section_start)s or %(section_end)s in a filename template for multiple clips.",
+            error.MultipleCookieSources => "Choose either a cookie file or a browser profile.",
             error.MissingName => "Enter a name.",
+            error.MissingOutput => "Choose an output file.",
             error.MissingId => "Select an item first.",
             error.InvalidInterval => "Enter an interval of at least one hour.",
             error.NoFormats => "No downloadable formats were found for this source.",
+            error.EmptyPlaylist => "No playlist entries were found for this source.",
             error.JobFailed => "A job failed. Open its log for details.",
             error.OperationFailed => "The operation failed.",
             else => @errorName(err),
@@ -87,6 +105,7 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
     switch (request.op) {
         .snapshot => try snapshot(app, output),
         .inspect => try inspect(app, try required(request.source, error.MissingSource), output),
+        .inspect_playlist => try inspectPlaylist(app, try required(request.source, error.MissingSource), output),
         .enqueue => {
             const id = try app.enqueue(.{
                 .sources = &.{try required(request.source, error.MissingSource)},
@@ -95,6 +114,20 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
                 .disable_audio_extraction = request.disable_audio_extraction,
             });
             try respond(output, .{ .id = id });
+        },
+        .enqueue_batch => {
+            if (request.sources.len == 0 or request.sources.len > 100) return error.InvalidBatch;
+            const sources = try allocator.alloc([]const u8, request.sources.len);
+            for (request.sources, sources) |source, *selected| {
+                selected.* = try required(source, error.MissingSource);
+            }
+            const ids = try app.enqueueSeparately(.{
+                .sources = sources,
+                .options = request.options,
+                .profile = request.profile,
+                .disable_audio_extraction = request.disable_audio_extraction,
+            });
+            try respond(output, .{ .ids = ids });
         },
         .log => try respond(output, try readLog(app, request.id orelse return error.MissingId, 24 * 1024)),
         else => {
@@ -112,9 +145,19 @@ fn act(app: App, request: Request) !void {
             try checkStatus(try app.queue(.{ .retry = id }));
             if (try app.runQueue(id) != 0) return error.JobFailed;
         },
+        .pause, .cancel => try app.interruptJob(request.id orelse return error.MissingId, request.attempt, if (request.op == .pause) .pause else .cancel),
+        .resume_job => {
+            const id = request.id orelse return error.MissingId;
+            try checkStatus(try app.queue(.{ .resume_job = id }));
+            if (try app.runQueue(id) != 0) return error.JobFailed;
+        },
         .remove => try checkStatus(try app.queue(.{ .remove = request.id orelse return error.MissingId })),
         .open => try checkStatus(try app.library(.{ .open = request.id orelse return error.MissingId })),
         .reveal => try checkStatus(try app.library(.{ .reveal = request.id orelse return error.MissingId })),
+        .convert => try checkStatus(try app.library(.{ .convert = .{
+            .id = request.id orelse return error.MissingId,
+            .output = try required(request.output, error.MissingOutput),
+        } })),
         .profile_save => try checkStatus(try app.profile(.{ .set = .{
             .name = request.name orelse return error.MissingName,
             .options = request.options,
@@ -131,6 +174,7 @@ fn act(app: App, request: Request) !void {
         },
         .subscription_remove => try checkStatus(try app.subscription(.{ .remove = request.name orelse return error.MissingName })),
         .subscription_run => if (try app.subscription(.{ .run = request.name }) != 0) return error.JobFailed,
+        .subscription_auto_check => try app.setAutomaticChecks(request.enabled),
         else => unreachable,
     }
 }
@@ -174,8 +218,10 @@ fn snapshot(app: App, output: *std.Io.Writer) !void {
         .jobs = jobs,
         .profiles = data.profiles.items,
         .subscriptions = data.subscriptions.items,
+        .auto_check_subscriptions = data.auto_check_subscriptions,
         .media = data.media.items,
         .worker_active = worker_active,
+        .platform = @tagName(builtin.os.tag),
         .home = try paths.absolute(app.allocator, app.home, app.home),
         .destination = try paths.destination(app.allocator, app.home, null),
     });
@@ -184,6 +230,33 @@ fn snapshot(app: App, output: *std.Io.Writer) !void {
 fn inspect(app: App, source: []const u8, output: *std.Io.Writer) !void {
     const programs = try download.findPrograms(app.allocator, app.env, app.home, app.stderr);
     const result = try download.inspectFormats(app.allocator, app.env, programs, source);
+    try checkInspection(app, result);
+    const media = try std.json.parseFromSliceLeaky(MediaInfo, app.allocator, result.stdout, .{ .ignore_unknown_fields = true });
+    const playable = playableMedia(media) orelse return error.NoFormats;
+    try respond(output, .{ .title = playable.title, .formats = playable.formats });
+}
+
+fn inspectPlaylist(app: App, source: []const u8, output: *std.Io.Writer) !void {
+    const programs = try download.findPrograms(app.allocator, app.env, app.home, app.stderr);
+    const result = try download.inspectPlaylist(app.allocator, app.env, programs, source);
+    try checkInspection(app, result);
+    const Entry = struct { playlist_index: ?u32 = null, title: ?[]const u8 = null };
+    const View = struct { index: u32, title: ?[]const u8 };
+    var entries: std.ArrayList(View) = .empty;
+    var lines = std.mem.tokenizeAny(u8, result.stdout, "\r\n");
+    while (lines.next()) |line| {
+        const entry = std.json.parseFromSliceLeaky(Entry, app.allocator, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        const index = entry.playlist_index orelse continue;
+        try entries.append(app.allocator, .{ .index = index, .title = entry.title });
+    }
+    if (entries.items.len == 0) return error.EmptyPlaylist;
+    try respond(output, entries.items);
+}
+
+fn checkInspection(app: App, result: std.process.Child.RunResult) !void {
     switch (result.term) {
         .Exited => |code| if (code != 0) {
             try app.stderr.writeAll(result.stderr);
@@ -191,9 +264,6 @@ fn inspect(app: App, source: []const u8, output: *std.Io.Writer) !void {
         },
         else => return error.OperationFailed,
     }
-    const media = try std.json.parseFromSliceLeaky(MediaInfo, app.allocator, result.stdout, .{ .ignore_unknown_fields = true });
-    const playable = playableMedia(media) orelse return error.NoFormats;
-    try respond(output, .{ .title = playable.title, .formats = playable.formats });
 }
 
 fn playableMedia(media: MediaInfo) ?MediaInfo {

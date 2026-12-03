@@ -3,6 +3,7 @@
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const composer = $("#composer");
+const sourceField = $("#source");
 const profileEditor = $("#profile-editor");
 const subscriptionForm = $("#subscription-form");
 let snapshot = { jobs: [], media: [], profiles: [], subscriptions: [], worker_active: false, destination: "~/Movies" };
@@ -10,6 +11,9 @@ let lastSnapshot = "";
 let refreshing = false;
 let running = false;
 let currentLog = null;
+let pendingLinks = [];
+let converting = false;
+let nextAutomaticCheck = 0;
 
 async function request(op, payload = {}) {
   const result = await window.webkit.messageHandlers.allonsy.postMessage({ op, ...payload });
@@ -123,6 +127,7 @@ function render() {
   const queued = snapshot.jobs.filter(({ job }) => job.status === "queued").length;
   $("#run-queue").disabled = busy || queued === 0;
   $("#run-due").disabled = busy || snapshot.subscriptions.length === 0;
+  $("#automatic-checks").checked = !!snapshot.auto_check_subscriptions;
   $("#queue-count").textContent = snapshot.jobs.length ? `${queued} queued · ${snapshot.jobs.length} total` : "No downloads yet";
   $("#default-destination").textContent = compactPath(snapshot.destination);
   $("#default-destination").title = snapshot.destination;
@@ -143,11 +148,14 @@ function render() {
     const destination = job.options.output_dir ? ` · ${compactPath(job.options.output_dir)}` : "";
     const item = row(title, `Job ${job.id}${extra}${destination}`);
     item.item.classList.add("queue-row");
-    const statuses = { queued: "Queued", running: "Running", complete: "Complete", failed: "Failed" };
+    const statuses = { queued: "Queued", running: "Running", complete: "Complete", failed: "Failed", paused: "Paused", cancelled: "Cancelled" };
     const interrupted = job.status === "running" && !snapshot.worker_active;
     const jobStatus = interrupted ? "failed" : job.status;
     item.item.dataset.status = jobStatus;
-    const status = interrupted ? "Interrupted" : progress == null ? statuses[jobStatus] : `Running · ${Math.round(progress)}%`;
+    let status = statuses[jobStatus];
+    if (interrupted) status = "Interrupted";
+    else if (job.interruption) status = job.interruption === "pause" ? "Pausing…" : "Cancelling…";
+    else if (jobStatus === "running" && progress != null) status = `Running · ${Math.round(progress)}%`;
     item.actions.before(element("span", `status ${jobStatus}`, status));
     if (jobStatus === "running") {
       const bar = element("progress");
@@ -166,6 +174,12 @@ function render() {
     }, { key: `library-${job.id}` }));
     if (jobStatus !== "queued") item.actions.append(button("View log", () => showLog(job.id, { opening: true }), { key: `log-${job.id}` }));
     if (jobStatus === "failed") item.actions.append(button("Retry", () => run("retry", { id: job.id }), { disabled: busy, key: `retry-${job.id}` }));
+    if (jobStatus === "running") {
+      const action = { id: job.id, attempt: job.attempt };
+      item.actions.append(button("Pause", () => command("pause", action), { disabled: !!job.interruption, key: `pause-${job.id}` }));
+      item.actions.append(button("Cancel", () => command("cancel", action), { disabled: !!job.interruption, key: `cancel-${job.id}` }));
+    }
+    if (jobStatus === "paused") item.actions.append(button("Resume", () => run("resume_job", { id: job.id }), { disabled: busy, key: `resume-${job.id}` }));
     if (jobStatus !== "running") item.actions.append(button("Remove", () => command("remove", { id: job.id }), { key: `remove-${job.id}` }));
     return item.item;
   });
@@ -208,9 +222,29 @@ function renderLibrary() {
   rows("#media", files.map(file => {
     const item = row(fileName(file.path), compactPath(file.path));
     item.actions.append(button("Open file", () => command("open", { id: file.id }), { key: `media-${file.id}` }),
-      button("Show in Finder", () => command("reveal", { id: file.id }), { key: `reveal-${file.id}` }));
+      button("Convert file", () => convertFile(file), { disabled: converting, key: `convert-${file.id}` }),
+      button(snapshot.platform === "linux" ? "Show in folder" : "Show in Finder", () => command("reveal", { id: file.id }), { key: `reveal-${file.id}` }));
     return item.item;
   }), query ? "No files match this search." : "Completed downloads will appear here.");
+}
+
+async function convertFile(file) {
+  converting = true;
+  renderLibrary();
+  try {
+    const basename = fileName(file.path).replace(/\.[^.]+$/, "");
+    const output = await request("save_file", { name: `${basename}-converted.mp4` });
+    if (output) {
+      notify("Converting file…");
+      await request("convert", { id: file.id, output });
+      notify("Converted file saved.");
+    }
+  } catch (error) {
+    notify(error.message ?? String(error), true);
+  } finally {
+    converting = false;
+    renderLibrary();
+  }
 }
 
 function showDestination(form, value = "") {
@@ -228,7 +262,11 @@ function getOptions(form) {
     const key = field.dataset.option;
     if (field.type === "checkbox") values[key] = field.checked;
     else if (form === composer && key === "audio_format" && field.value === "inherit") continue;
-    else if (field.value.trim()) values[key] = key === "section" ? `*${field.value.trim().replace(/^\*/, "")}` : field.value.trim();
+    else if (key === "section") {
+      const ranges = field.value.split(/\r?\n/).map(range => range.trim()).filter(Boolean).map(range => `*${range.replace(/^\*/, "")}`);
+      if (ranges.length === 1) values.section = ranges[0];
+      if (ranges.length > 1) values.sections = ranges;
+    } else if (field.value.trim()) values[key] = field.value.trim();
   }
   return values;
 }
@@ -246,7 +284,10 @@ function editProfile(profile) {
   for (const field of $$("[data-option]", profileEditor)) {
     const value = options[field.dataset.option];
     if (field.type === "checkbox") field.checked = Boolean(value);
-    else if (field.dataset.option === "section") field.value = (value ?? "").replace(/^\*/, "");
+    else if (field.dataset.option === "section") {
+      const ranges = options.sections?.length ? options.sections : value ? [value] : [];
+      field.value = ranges.map(range => range.replace(/^\*/, "")).join("\n");
+    }
     else {
       if (field.tagName === "SELECT") {
         $("[data-stored-value]", field)?.remove();
@@ -299,6 +340,9 @@ function goTo(page) {
 }
 
 let inspectedSource = "";
+let playlistSource = "";
+let playlistPreviewSource = "";
+let selectedPlaylist = [];
 function closeInspection() {
   $("#inspection").hidden = true;
   $("#inspect").focus();
@@ -333,10 +377,123 @@ for (const form of [composer, profileEditor]) {
 const audioExtraction = $("[data-option=audio_format]", composer);
 audioExtraction.prepend(new Option("Use profile setting", "inherit", true, true));
 
+function linksIn(text) {
+  const found = [];
+  for (const line of text.split(/\r?\n/)) {
+    const source = line.trim();
+    if (source.startsWith("#")) continue;
+    if (/^[\w-]{11}$/.test(source)) {
+      found.push(source);
+    } else {
+      for (const token of source.split(/\s+/)) {
+        if (!/^https?:\/\//i.test(token)) continue;
+        try {
+          new URL(token);
+          found.push(token);
+        } catch {
+          // Ignore malformed links in pasted text.
+        }
+      }
+    }
+  }
+  return [...new Set(found)];
+}
+
+function showPendingLinks(links) {
+  pendingLinks = links;
+  $("#link-review").hidden = links.length < 2;
+  $("#link-count").textContent = `${links.length} links ready to queue`;
+  $("#pending-links").replaceChildren(...links.map(link => element("li", "", link)));
+  $("#inspect").disabled = links.length > 1;
+  $("#inspect-playlist").disabled = links.length > 1;
+}
+
+function stageLinks(links) {
+  if (!links.length) return notify("No video links found.", true);
+  if (links.length > 100) return notify("Add up to 100 links at a time.", true);
+  notify();
+  sourceField.value = links[0];
+  showPendingLinks(links.length > 1 ? links : []);
+  resetSourceSelection(links.length > 1);
+  sourceField.focus();
+}
+
+async function updateClipboardHint() {
+  try {
+    $("#intake-hint").textContent = await request("clipboard_available") ? "Clipboard available · Drop links here" : "Or drop links here";
+  } catch {
+    $("#intake-hint").textContent = "Or drop links here";
+  }
+}
+
+$("#paste-links").addEventListener("click", async () => {
+  try {
+    stageLinks(linksIn(await request("paste_links")));
+  } catch (error) {
+    notify(error.message ?? String(error), true);
+  }
+});
+$("#clear-links").addEventListener("click", () => {
+  sourceField.value = "";
+  sourceField.dispatchEvent(new Event("input"));
+  sourceField.focus();
+});
+$("#downloads").addEventListener("paste", event => {
+  if (event.target !== sourceField && event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
+  const links = linksIn(event.clipboardData?.getData("text/plain") ?? "");
+  if (event.target === sourceField && links.length <= 1) return;
+  if (!links.length) return;
+  event.preventDefault();
+  stageLinks(links);
+});
+const downloadsPage = $("#downloads");
+let dragDepth = 0;
+function isLinkDrag(event) {
+  const types = [...(event.dataTransfer?.types ?? [])];
+  return types.includes("text/uri-list") || types.includes("text/plain");
+}
+downloadsPage.addEventListener("dragenter", event => {
+  if (!isLinkDrag(event)) return;
+  event.preventDefault();
+  dragDepth++;
+  composer.classList.add("accepting-drop");
+});
+downloadsPage.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) composer.classList.remove("accepting-drop");
+});
+downloadsPage.addEventListener("dragover", event => {
+  if (!isLinkDrag(event)) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "copy";
+});
+downloadsPage.addEventListener("drop", event => {
+  event.preventDefault();
+  dragDepth = 0;
+  composer.classList.remove("accepting-drop");
+  if (!isLinkDrag(event)) return;
+  const text = event.dataTransfer.getData("text/uri-list") || event.dataTransfer.getData("text/plain");
+  stageLinks(linksIn(text));
+});
+window.addEventListener("focus", updateClipboardHint);
+updateClipboardHint();
+
 for (const control of $$("[data-page]")) control.addEventListener("click", () => goTo(control.dataset.page));
 $("#search").addEventListener("input", renderLibrary);
-$("#source").addEventListener("input", () => {
-  if (inspectedSource && $("#source").value.trim() !== inspectedSource) {
+function resetSourceSelection(batch = false) {
+  if (playlistPreviewSource && (sourceField.value.trim() !== playlistPreviewSource || batch)) {
+    $("#playlist-selection").hidden = true;
+    playlistPreviewSource = "";
+  }
+  if (playlistSource && (sourceField.value.trim() !== playlistSource || batch)) {
+    $("[data-option=playlist_items]", composer).value = "";
+    $("[data-option=playlist]", composer).checked = false;
+    $("#selected-playlist").hidden = true;
+    $("#playlist-selection").hidden = true;
+    selectedPlaylist = [];
+    playlistSource = "";
+  }
+  if (inspectedSource && (sourceField.value.trim() !== inspectedSource || batch)) {
     $("#inspection").hidden = true;
     if (!$("#selected-format").hidden) {
       $("[data-option=format]", composer).value = "";
@@ -345,6 +502,10 @@ $("#source").addEventListener("input", () => {
     $("#selected-format").hidden = true;
     inspectedSource = "";
   }
+}
+sourceField.addEventListener("input", () => {
+  if (pendingLinks.length) showPendingLinks([]);
+  resetSourceSelection();
 });
 $("[data-option=format]", composer).addEventListener("input", () => { $("#selected-format").hidden = true; });
 $("#inspect").addEventListener("click", async () => {
@@ -355,7 +516,7 @@ $("#inspect").addEventListener("click", async () => {
   notify();
   try {
     const media = await request("inspect", { source });
-    if ($("#source").value.trim() !== source) return;
+    if (sourceField.value.trim() !== source || pendingLinks.length > 1) return;
     inspectedSource = source;
     const title = $("#inspection-title");
     title.textContent = media.title || "Available formats";
@@ -371,22 +532,85 @@ $("#inspect").addEventListener("click", async () => {
   } catch (error) {
     notify(error.message ?? String(error), true);
   } finally {
-    $("#inspect").disabled = false;
+    $("#inspect").disabled = pendingLinks.length > 1;
     $("#inspect").textContent = "Inspect formats";
   }
 });
 $("#close-inspection").addEventListener("click", closeInspection);
+
+function playlistCheckboxes() {
+  return $$("input[type=checkbox]", $("#playlist-entries"));
+}
+
+function updatePlaylistSelection() {
+  const entries = playlistCheckboxes();
+  $("#toggle-playlist").textContent = entries.every(entry => entry.checked) ? "Clear selection" : "Select all";
+  $("#use-playlist").disabled = !entries.some(entry => entry.checked);
+}
+
+function closePlaylist() {
+  $("#playlist-selection").hidden = true;
+  $("#inspect-playlist").focus();
+}
+
+$("#inspect-playlist").addEventListener("click", async event => {
+  const source = sourceField.value.trim();
+  if (!source) return sourceField.reportValidity();
+  const opener = event.currentTarget;
+  opener.disabled = true;
+  try {
+    const entries = await request("inspect_playlist", { source });
+    if (sourceField.value.trim() !== source || pendingLinks.length > 1) return;
+    playlistPreviewSource = source;
+    $("#playlist-entries").replaceChildren(...entries.map(entry => {
+      const label = element("label", "row");
+      const checkbox = element("input");
+      checkbox.type = "checkbox";
+      checkbox.value = String(entry.index);
+      checkbox.checked = selectedPlaylist.includes(checkbox.value);
+      label.append(checkbox, `${entry.index}. ${entry.title || "Untitled entry"}`);
+      return label;
+    }));
+    updatePlaylistSelection();
+    $("#playlist-selection").hidden = false;
+    $("#playlist-title").focus();
+  } catch (error) {
+    notify(error.message ?? String(error), true);
+  } finally {
+    opener.disabled = pendingLinks.length > 1;
+  }
+});
+$("#playlist-entries").addEventListener("change", updatePlaylistSelection);
+$("#toggle-playlist").addEventListener("click", () => {
+  const entries = playlistCheckboxes();
+  const checked = !entries.every(entry => entry.checked);
+  for (const entry of entries) entry.checked = checked;
+  updatePlaylistSelection();
+});
+$("#close-playlist").addEventListener("click", closePlaylist);
+$("#use-playlist").addEventListener("click", () => {
+  if (sourceField.value.trim() !== playlistPreviewSource || pendingLinks.length > 1) return closePlaylist();
+  selectedPlaylist = playlistCheckboxes().filter(entry => entry.checked).map(entry => entry.value);
+  playlistSource = sourceField.value.trim();
+  $("[data-option=playlist_items]", composer).value = selectedPlaylist.join(",");
+  $("[data-option=playlist]", composer).checked = true;
+  const count = selectedPlaylist.length;
+  $("#selected-playlist").textContent = `${count} playlist ${count === 1 ? "entry" : "entries"} selected`;
+  $("#selected-playlist").hidden = false;
+  closePlaylist();
+});
 composer.addEventListener("submit", async event => {
   event.preventDefault();
-  const source = composer.elements.namedItem("source");
   const submit = $("[type=submit]", composer);
-  const payload = { source: source.value, profile: composer.elements.namedItem("profile").value || null, options: getOptions(composer) };
+  const batch = pendingLinks.length > 1;
+  const sources = batch ? { sources: pendingLinks } : { source: sourceField.value };
+  const payload = { ...sources, profile: composer.elements.namedItem("profile").value || null, options: getOptions(composer) };
   if (audioExtraction.value === "") payload.disable_audio_extraction = true;
   submit.disabled = true;
-  if (await command("enqueue", payload, "Added to queue.")) {
-    source.value = "";
-    source.dispatchEvent(new Event("input"));
-    source.focus();
+  if (await command(batch ? "enqueue_batch" : "enqueue", payload, "Added to queue.")) {
+    sourceField.value = "";
+    sourceField.dispatchEvent(new Event("input"));
+    sourceField.focus();
   }
   submit.disabled = false;
 });
@@ -420,7 +644,25 @@ subscriptionForm.addEventListener("submit", async event => {
   submit.disabled = false;
 });
 $("#run-due").addEventListener("click", () => run("subscription_run", {}));
+$("#automatic-checks").addEventListener("change", async event => {
+  const setting = event.currentTarget;
+  setting.disabled = true;
+  await command("subscription_auto_check", { enabled: setting.checked });
+  setting.checked = !!snapshot.auto_check_subscriptions;
+  setting.disabled = false;
+  nextAutomaticCheck = 0;
+});
+
+async function checkForUpdates() {
+  await refresh();
+  const now = Date.now();
+  if (snapshot.auto_check_subscriptions && !snapshot.worker_active && !running && now >= nextAutomaticCheck &&
+      snapshot.subscriptions.some(source => source.next_due <= now / 1000)) {
+    nextAutomaticCheck = now + 60_000;
+    await run("subscription_run", {});
+  }
+}
 
 render();
-refresh();
-window.setInterval(refresh, 1500);
+checkForUpdates();
+window.setInterval(checkForUpdates, 1500);

@@ -1,5 +1,78 @@
 import { test, expect, jobView } from "./desktop.fixture.js";
 
+test("pauses an active attempt and resumes the same queued download", async ({ page, desktop }) => {
+  const view = jobView(18, "https://media.example.test/transfer");
+  view.job.status = "running";
+  view.job.attempt = 2;
+  view.progress = 45;
+  desktop.state.jobs = [view];
+  desktop.state.worker_active = true;
+  desktop.handlers.set("pause", () => { view.job.interruption = "pause"; });
+  desktop.handlers.set("resume_job", () => {
+    view.job.status = "running";
+    view.job.attempt++;
+    desktop.state.worker_active = true;
+  });
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  expect(desktop.calls.at(-1)).toMatchObject({ op: "pause", id: 18, attempt: 2 });
+  await expect(page.getByText("Pausing…")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
+  view.job.status = "paused";
+  view.job.interruption = null;
+  desktop.state.worker_active = false;
+  await page.getByRole("button", { name: "Resume" }).click();
+  expect(desktop.calls.at(-1)).toMatchObject({ op: "resume_job", id: 18 });
+  await expect(page.getByText("Running · 45%")).toBeVisible();
+});
+
+test("previews pasted and dropped links before adding a batch to the queue", async ({ page, desktop }) => {
+  const first = "https://media.example.test/one";
+  const second = "https://media.example.test/two";
+  desktop.handlers.set("paste_links", () => `${first}\n${first}\n${second}`);
+  desktop.handlers.set("enqueue_batch", ({ sources }) => {
+    desktop.state.jobs = sources.map((source, index) => jobView(index + 1, source));
+    return { ids: [1, 2] };
+  });
+
+  await expect(page.getByText("Clipboard available", { exact: false })).toBeVisible();
+  expect(desktop.calls).toEqual([]);
+  await page.getByRole("button", { name: "Paste links" }).click();
+  await expect(page.getByText("2 links ready to queue")).toBeVisible();
+  await expect(page.locator("#pending-links li")).toHaveText([first, second]);
+  await expect(page.getByRole("button", { name: "Inspect formats" })).toBeDisabled();
+  expect(desktop.calls.map(call => call.op)).toEqual(["paste_links"]);
+
+  const dataTransfer = await page.evaluateHandle(({ first, second }) => {
+    const data = new DataTransfer();
+    data.setData("text/uri-list", `# comment\r\n${second}\r\n${first}`);
+    return data;
+  }, { first, second });
+  const downloads = page.locator("#downloads");
+  await downloads.dispatchEvent("dragenter", { dataTransfer });
+  await expect(page.locator("#composer")).toHaveClass(/accepting-drop/);
+  await downloads.dispatchEvent("drop", { dataTransfer });
+  await expect(page.locator("#composer")).not.toHaveClass(/accepting-drop/);
+  await expect(page.locator("#pending-links li")).toHaveText([second, first]);
+  await page.locator("#composer [type=submit]").click();
+  await expect(page.locator("#jobs .queue-row")).toHaveCount(2);
+  expect(desktop.calls.at(-1)).toMatchObject({ op: "enqueue_batch", sources: [second, first] });
+});
+
+test("queues only the selected playlist positions", async ({ page, desktop }) => {
+  const source = "https://media.example.test/playlist";
+  desktop.handlers.set("inspect_playlist", () => [{ index: 1, title: "First" }, { index: 3, title: "Third" }]);
+  desktop.handlers.set("enqueue", () => ({ id: 1 }));
+  await page.getByLabel("Source", { exact: true }).fill(source);
+  await page.getByRole("button", { name: "Choose playlist items" }).click();
+  await page.getByRole("checkbox", { name: "3. Third" }).check();
+  await page.getByRole("button", { name: "Use selection" }).click();
+  await expect(page.getByText("1 playlist entry selected")).toBeVisible();
+  await page.locator("#composer [type=submit]").click();
+  await expect.poll(() => desktop.calls.at(-1)).toMatchObject({
+    op: "enqueue", source, options: { playlist: true, playlist_items: "3" },
+  });
+});
+
 test("queues inspected video with an audio profile, recovers failure, and finds the file", async ({ page, desktop }) => {
   const { state, handlers, calls } = desktop;
   const source = "https://media.example.test/field-recording";

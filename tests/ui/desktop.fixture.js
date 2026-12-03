@@ -43,6 +43,7 @@ export const test = base.extend({
     await page.exposeFunction("allonsyTestRequest", async request => {
       const { op, ...payload } = request;
       if (op === "snapshot") return JSON.stringify({ ok: true, data: state });
+      if (op === "clipboard_available") return { ok: true, data: true };
       calls.push(request);
       const handler = handlers.get(op);
       if (!handler) {

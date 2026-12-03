@@ -7,15 +7,17 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; color: var(--text); background: var(--bg); display: grid; grid-template-columns: 186px minmax(0, 1fr); min-height: 100vh; }
-button, input, select { font: inherit; }
+button, input, select, textarea { font: inherit; }
 button { border: 1px solid var(--line); color: var(--text); background: var(--panel); padding: 7px 12px; min-height: 34px; border-radius: 4px; font-weight: 600; cursor: pointer; white-space: nowrap; }
 button:not(:disabled):hover { background: #263332; border-color: var(--line-strong); }
 button:disabled { opacity: .48; cursor: default; }
 button.primary { background: var(--mint); color: var(--ink); border-color: var(--mint); }
 button.primary:not(:disabled):hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
-input, select { border: 1px solid var(--line-strong); background: var(--input); color: var(--text); border-radius: 4px; padding: 7px 10px; min-height: 34px; width: 100%; min-width: 0; }
-input::placeholder { color: var(--muted); }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
+input, select, textarea { border: 1px solid var(--line-strong); background: var(--input); color: var(--text); border-radius: 4px; padding: 7px 10px; min-height: 34px; width: 100%; min-width: 0; }
+input::placeholder, textarea::placeholder { color: var(--muted); }
+textarea { resize: vertical; }
+.options-grid small { color: var(--muted); font-weight: 400; }
 label { color: var(--text); font-weight: 600; }
 label > input:not([type=checkbox]), label > select { display: block; margin-top: 6px; }
 h1, h2, p { margin: 0; }
@@ -45,6 +47,12 @@ main { padding: 34px clamp(21px, 4vw, 42px) 38px; min-width: 0; }
 .source-label { display: block; margin-bottom: 7px; }
 .source-row { display: grid; grid-template-columns: minmax(160px, 1fr) auto auto; align-items: center; gap: 8px; }
 .source-row input, .source-row button { min-height: 42px; }
+.intake-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-top: 10px; color: var(--muted); }
+.intake-actions button { min-height: 32px; }
+.intake-review { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+#pending-links { max-height: 140px; overflow: auto; padding-left: 22px; margin: 0; overflow-wrap: anywhere; }
+#pending-links li + li { margin-top: 5px; }
+.composer.accepting-drop { outline: 2px solid var(--mint); outline-offset: 2px; background: #20352e; }
 .settings-row { display: flex; flex-wrap: wrap; align-items: end; gap: 9px; margin-top: 12px; }
 .settings-row label { min-width: 145px; }
 .settings-row select { max-width: 245px; }
@@ -56,6 +64,7 @@ summary { color: var(--text); font-weight: 600; cursor: pointer; }
 details .options-grid { margin-top: 13px; }
 .checkboxes { display: flex; flex-wrap: wrap; gap: 9px 16px; margin-top: 12px; }
 .checkboxes label { display: flex; align-items: center; gap: 6px; }
+.automatic-checks { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; margin: 0; accent-color: var(--mint); }
 .section { margin-top: 29px; }
 .section-heading { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
@@ -109,6 +118,7 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 .notice { margin: 0 auto 13px; max-width: 1100px; padding: 9px 12px; border: 1px solid var(--line); border-left-color: var(--mint); color: var(--mint); background: #1d2e2a; border-radius: 4px; overflow-wrap: anywhere; }
 .notice.error { color: var(--danger); background: #322422; border-left-color: var(--danger); }
 .format-list { max-height: 270px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; }
+#playlist-entries label { display: flex; align-items: center; gap: 10px; font-weight: 500; overflow-wrap: anywhere; }
 .search-row { display: grid; gap: 7px; margin-bottom: 13px; }
 .search-row input { max-width: 440px; }
 #log-lines { max-height: 280px; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; padding: 11px; background: var(--input); border-radius: 4px; font: 12px/1.55 var(--mono); }

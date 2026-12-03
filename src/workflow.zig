@@ -8,6 +8,11 @@ const state = @import("state.zig");
 const Allocator = std.mem.Allocator;
 const fs = std.fs;
 const eq = std.mem.eql;
+var worker_signal: std.atomic.Value(u8) = .init(0);
+
+fn rememberWorkerSignal(signal: c_int) callconv(.c) void {
+    worker_signal.store(@intCast(signal), .monotonic);
+}
 
 pub const App = struct {
     allocator: Allocator,
@@ -48,6 +53,20 @@ pub const App = struct {
         return id;
     }
 
+    pub fn enqueueSeparately(self: App, request: cli.DownloadRequest) ![]u64 {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        var options = try self.jobOptions(data, request.profile, request.options);
+        if (request.disable_audio_extraction) options.audio_format = null;
+        const ids = try self.allocator.alloc(u64, request.sources.len);
+        for (ids, 0..) |*id, index| {
+            id.* = try self.addJob(&data, request.sources[index..][0..1], options);
+        }
+        try self.store.save(data);
+        return ids;
+    }
+
     fn jobOptions(self: App, data: state.State, name: ?[]const u8, options: download.Options) !download.Options {
         var merged = options;
         if (name) |profile_name| {
@@ -56,6 +75,8 @@ pub const App = struct {
             merged = mergeOptions(data.profiles.items[index].options, options);
         }
         merged.output_dir = try paths.destination(self.allocator, self.home, merged.output_dir);
+        if (merged.cookies_file) |file| merged.cookies_file = try paths.absolute(self.allocator, self.home, file);
+        try download.validateOptions(merged);
         return merged;
     }
 
@@ -72,6 +93,10 @@ pub const App = struct {
                 return 0;
             },
             .run => |id| return self.runQueue(id),
+            .pause, .cancel => |id| {
+                try self.interruptJob(id, null, if (command == .pause) .pause else .cancel);
+                return 0;
+            },
             .log => |id| {
                 const filename = try self.jobPath(self.allocator, id, "log");
                 const file = fs.openFileAbsolute(filename, .{}) catch |err| switch (err) {
@@ -97,19 +122,21 @@ pub const App = struct {
                 for (job.sources) |source| try self.stdout.print("\t{s}", .{source});
                 try self.stdout.writeByte('\n');
             },
-            .retry, .remove => |id| {
+            .retry, .resume_job, .remove => |id| {
                 const index = indexOfId(state.Job, data.jobs.items, id) orelse
                     return self.report("Job #{d} does not exist", .{id});
                 const job = &data.jobs.items[index];
                 if (job.status == .running) {
                     const runner = try self.runnerLock();
                     defer runner.close();
-                    const results = try self.jobPath(self.allocator, id, "jsonl");
-                    try recordResults(self.allocator, &data, id, results);
-                    job.status = .failed;
+                    try self.recoverJob(&data, job);
                 }
-                if (command == .retry) {
-                    if (job.status != .failed) return self.report("Job #{d} is {s}", .{ id, @tagName(job.status) });
+                if (command != .remove) {
+                    const allowed: state.Status = if (command == .retry) .failed else .paused;
+                    if (job.status != allowed) {
+                        try self.store.save(data);
+                        return self.report("Job #{d} is {s}", .{ id, @tagName(job.status) });
+                    }
                     job.status = .queued;
                     job.exit_code = null;
                 } else {
@@ -126,6 +153,48 @@ pub const App = struct {
         return 0;
     }
 
+    pub fn interruptJob(self: App, id: u64, attempt: ?u64, action: download.Interruption) !void {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        const index = indexOfId(state.Job, data.jobs.items, id) orelse
+            return self.report("Job #{d} does not exist", .{id});
+        const job = &data.jobs.items[index];
+        if (attempt) |expected| {
+            if (job.attempt != expected or job.status != .running) return self.report("Job #{d} has changed. Refresh the queue.", .{id});
+        }
+        switch (job.status) {
+            .queued, .paused => job.status = switch (action) {
+                .pause => .paused,
+                .cancel => .cancelled,
+            },
+            .running => {
+                // A missing worker means this attempt was interrupted by a crash.
+                // Record its outputs before applying the requested state transition.
+                const runner = self.store.lockRunner() catch |err| switch (err) {
+                    error.WouldBlock => {
+                        if (job.interruption != null) return self.report("Job #{d} is already stopping", .{id});
+                        job.interruption = action;
+                        try self.store.save(data);
+                        return;
+                    },
+                    else => return err,
+                };
+                defer runner.close();
+                const results = try self.jobPath(self.allocator, id, "jsonl");
+                try recordResults(self.allocator, &data, id, results);
+                job.interruption = null;
+                job.status = if (action == .pause) .paused else .cancelled;
+                try self.store.save(data);
+                try self.removeJobFile(results);
+                return;
+            },
+            .complete, .failed, .cancelled => return self.report("Job #{d} is {s}", .{ id, @tagName(job.status) }),
+        }
+        job.exit_code = null;
+        try self.store.save(data);
+    }
+
     pub fn runQueue(self: App, id: ?u64) !u8 {
         const runner = try self.runnerLock();
         defer runner.close();
@@ -138,22 +207,37 @@ pub const App = struct {
         if (ids.len == 0) return 0;
 
         const tools = try download.findPrograms(self.allocator, self.env, self.home, self.stderr);
+        worker_signal.store(0, .monotonic);
+        const handler: std.posix.Sigaction = .{ .handler = .{ .handler = rememberWorkerSignal }, .mask = std.mem.zeroes(std.posix.sigset_t), .flags = 0 };
+        var old_interrupt: std.posix.Sigaction = undefined;
+        var old_terminate: std.posix.Sigaction = undefined;
+        std.posix.sigaction(std.posix.SIG.INT, &handler, &old_interrupt);
+        std.posix.sigaction(std.posix.SIG.TERM, &handler, &old_terminate);
+        defer {
+            std.posix.sigaction(std.posix.SIG.INT, &old_interrupt, null);
+            std.posix.sigaction(std.posix.SIG.TERM, &old_terminate, null);
+        }
         // Keep the worker lock in yt-dlp if Allonsy is killed before the child exits.
         _ = try std.posix.fcntl(runner.handle, std.posix.F.SETFD, 0);
         var exit_code: u8 = 0;
         for (ids) |id| {
+            if (worker_signal.load(.monotonic) != 0) break;
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const allocator = arena.allocator();
             const job = (try self.startJob(allocator, id)) orelse continue;
             const results_path = try self.jobPath(allocator, id, "jsonl");
-            const status = self.executeJob(allocator, tools, job, results_path) catch |err| blk: {
+            var interruption: ?download.Interruption = null;
+            const status = self.executeJob(allocator, tools, job, results_path, &interruption) catch |err| blk: {
                 try self.stderr.print("Job #{d}: {s}\n", .{ id, @errorName(err) });
                 break :blk 1;
             };
-            try self.finishJob(allocator, id, status, results_path);
-            if (status != 0 and exit_code == 0) exit_code = status;
+            const signal = worker_signal.load(.monotonic);
+            try self.finishJob(allocator, id, status, if (signal == 0) interruption else null, results_path);
+            if (interruption == null and status != 0 and exit_code == 0) exit_code = status;
         }
+        const signal = worker_signal.load(.monotonic);
+        if (signal != 0) return 128 + signal;
         return exit_code;
     }
 
@@ -171,9 +255,7 @@ pub const App = struct {
         var recovered = false;
         for (data.jobs.items) |*job| {
             if (job.status != .running) continue;
-            const results = try self.jobPath(self.allocator, job.id, "jsonl");
-            try recordResults(self.allocator, &data, job.id, results);
-            job.status = .failed;
+            try self.recoverJob(&data, job);
             recovered = true;
         }
         if (recovered) try self.store.save(data);
@@ -194,6 +276,16 @@ pub const App = struct {
         return ids.items;
     }
 
+    fn recoverJob(self: App, data: *state.State, job: *state.Job) !void {
+        const results = try self.jobPath(self.allocator, job.id, "jsonl");
+        try recordResults(self.allocator, data, job.id, results);
+        job.status = if (job.interruption) |action| switch (action) {
+            .pause => .paused,
+            .cancel => .cancelled,
+        } else .failed;
+        job.interruption = null;
+    }
+
     fn startJob(self: App, allocator: Allocator, id: u64) !?state.Job {
         const guard = try self.store.lock();
         defer guard.close();
@@ -201,12 +293,13 @@ pub const App = struct {
         const index = indexOfId(state.Job, data.jobs.items, id) orelse return null;
         const job = &data.jobs.items[index];
         if (job.status != .queued) return null;
+        job.attempt = try std.math.add(u64, job.attempt, 1);
         job.status = .running;
         try self.store.save(data);
         return job.*;
     }
 
-    fn executeJob(self: App, allocator: Allocator, tools: download.Programs, job: state.Job, results_path: []const u8) !u8 {
+    fn executeJob(self: App, allocator: Allocator, tools: download.Programs, job: state.Job, results_path: []const u8, interruption: *?download.Interruption) !u8 {
         const filename = try self.jobPath(allocator, job.id, "log");
         const log_file = try fs.createFileAbsolute(filename, .{ .truncate = false, .mode = 0o600 });
         defer log_file.close();
@@ -214,31 +307,57 @@ pub const App = struct {
         var log = log_file.writerStreaming(&.{});
         try log.interface.print("\nJob #{d}\n", .{job.id});
 
-        return self.downloadJob(allocator, tools, job, results_path, &log.interface) catch |err| {
+        return self.downloadJob(allocator, tools, job, results_path, &log.interface, interruption) catch |err| {
             try log.interface.print("allonsy: {s}\n", .{@errorName(err)});
             return err;
         };
     }
 
-    fn downloadJob(self: App, allocator: Allocator, tools: download.Programs, job: state.Job, results_path: []const u8, log: *std.Io.Writer) !u8 {
+    const RunningJob = struct {
+        store: state.Store,
+        id: u64,
+        attempt: u64,
+
+        fn readInterruption(context: *const anyopaque) !?download.Interruption {
+            if (worker_signal.load(.monotonic) != 0) return .cancel;
+            const job: *const RunningJob = @ptrCast(@alignCast(context));
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            const guard = try job.store.lock();
+            defer guard.close();
+            const data = try job.store.load(arena.allocator());
+            const index = indexOfId(state.Job, data.jobs.items, job.id) orelse return error.JobNotFound;
+            const current = data.jobs.items[index];
+            if (current.status != .running or current.attempt != job.attempt) return error.InvalidAttempt;
+            return current.interruption;
+        }
+    };
+
+    fn downloadJob(self: App, allocator: Allocator, tools: download.Programs, job: state.Job, results_path: []const u8, log: *std.Io.Writer, interruption: *?download.Interruption) !u8 {
         const output = try paths.destination(allocator, self.home, job.options.output_dir);
         if (!eq(u8, output, "/")) try fs.cwd().makePath(output);
+        const running = RunningJob{ .store = self.store, .id = job.id, .attempt = job.attempt };
         return download.run(allocator, self.env, tools, output, job.sources, job.options, self.stdout, .{
             .log = log,
             .results_path = results_path,
             .stderr = self.stderr,
             .live = self.live_output,
+            .control = .{ .context = &running, .read = RunningJob.readInterruption, .applied = interruption },
         });
     }
 
-    fn finishJob(self: App, allocator: Allocator, id: u64, status: u8, results_path: []const u8) !void {
+    fn finishJob(self: App, allocator: Allocator, id: u64, status: u8, interruption: ?download.Interruption, results_path: []const u8) !void {
         const guard = try self.store.lock();
         defer guard.close();
         var data = try self.store.load(allocator);
         const index = indexOfId(state.Job, data.jobs.items, id) orelse return error.JobNotFound;
         const job = &data.jobs.items[index];
-        job.exit_code = status;
-        job.status = if (status == 0) .complete else .failed;
+        job.interruption = null;
+        job.exit_code = if (status != 0 and interruption != null) null else status;
+        job.status = if (status == 0) .complete else if (interruption) |action| switch (action) {
+            .pause => .paused,
+            .cancel => .cancelled,
+        } else .failed;
         try recordResults(allocator, &data, id, results_path);
         try self.store.save(data);
         try self.removeJobFile(results_path);
@@ -270,6 +389,8 @@ pub const App = struct {
             .set => |request| {
                 var options = request.options;
                 if (options.output_dir) |dir| options.output_dir = try paths.absolute(self.allocator, self.home, dir);
+                if (options.cookies_file) |file| options.cookies_file = try paths.absolute(self.allocator, self.home, file);
+                try download.validateOptions(options);
                 const item: state.Profile = .{ .name = request.name, .options = options };
                 if (indexOfName(state.Profile, data.profiles.items, item.name)) |index| {
                     data.profiles.items[index] = item;
@@ -333,6 +454,14 @@ pub const App = struct {
         return 0;
     }
 
+    pub fn setAutomaticChecks(self: App, enabled: bool) !void {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        data.auto_check_subscriptions = enabled;
+        try self.store.save(data);
+    }
+
     fn scheduleSubscriptions(self: App, name: ?[]const u8) ![]const u64 {
         const guard = try self.store.lock();
         defer guard.close();
@@ -345,6 +474,11 @@ pub const App = struct {
         const now = std.time.timestamp();
         var ids: std.ArrayList(u64) = .empty;
         var changed = false;
+        for (data.jobs.items) |*job| {
+            if (job.status != .running) continue;
+            try self.recoverJob(&data, job);
+            changed = true;
+        }
         for (data.subscriptions.items) |*entry| {
             if (name) |selected| {
                 if (!eq(u8, entry.name, selected)) continue;
@@ -353,6 +487,7 @@ pub const App = struct {
             const archive = try self.subscriptionArchive(entry.*);
             const previous = findSubscriptionJob(data.jobs.items, archive);
             if (previous) |job| {
+                if (job.status == .paused) continue;
                 if (job.status == .queued) {
                     try ids.append(self.allocator, job.id);
                     continue;
@@ -361,7 +496,7 @@ pub const App = struct {
             if (name == null and entry.next_due > now) continue;
 
             const id = if (previous) |job| blk: {
-                if (job.status == .complete) break :blk try self.addSubscriptionJob(&data, entry.*, archive);
+                if (job.status == .complete or job.status == .cancelled) break :blk try self.addSubscriptionJob(&data, entry.*, archive);
                 job.status = .queued;
                 job.exit_code = null;
                 break :blk job.id;
@@ -506,8 +641,12 @@ fn mergeOptions(base: download.Options, overrides: download.Options) download.Op
         .auto_subs = overrides.auto_subs or base.auto_subs,
         .thumbnail = overrides.thumbnail or base.thumbnail,
         .info_json = overrides.info_json or base.info_json,
-        .section = overrides.section orelse base.section,
+        .section = if (overrides.sections.len != 0) null else overrides.section orelse base.section,
+        .sections = if (overrides.sections.len != 0 or overrides.section != null) overrides.sections else base.sections,
         .rate_limit = overrides.rate_limit orelse base.rate_limit,
+        .filename = overrides.filename orelse base.filename,
+        .cookies_file = if (overrides.cookies_browser != null) overrides.cookies_file else overrides.cookies_file orelse base.cookies_file,
+        .cookies_browser = if (overrides.cookies_file != null) overrides.cookies_browser else overrides.cookies_browser orelse base.cookies_browser,
     };
 }
 
@@ -566,9 +705,10 @@ test "partial failure records playable results and retry keeps one library entry
     for (0..2) |attempt| {
         if (attempt > 0) try std.testing.expectEqual(@as(u8, 0), try app.queue(.{ .retry = id }));
         const job = (try app.startJob(allocator, id)).?;
-        const status = try app.executeJob(allocator, tools, job, results);
+        var interruption: ?download.Interruption = null;
+        const status = try app.executeJob(allocator, tools, job, results, &interruption);
         try std.testing.expectEqual(@as(u8, 7), status);
-        try app.finishJob(allocator, id, status, results);
+        try app.finishJob(allocator, id, status, interruption, results);
 
         const guard = try app.store.lock();
         defer guard.close();

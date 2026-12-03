@@ -50,6 +50,16 @@ def main():
         assert request("remove", id=second["id"])["ok"]
         assert len(request("snapshot")["data"]["jobs"]) == 1
 
+        rejected = request("enqueue_batch", sources=["https://example.com/first", " "], profile="Music")
+        assert not rejected["ok"]
+        assert len(request("snapshot")["data"]["jobs"]) == 1
+        batch = request("enqueue_batch", sources=[" https://example.com/first ", "https://example.com/second"], profile="Music")
+        assert batch["ok"]
+        jobs = [view["job"] for view in request("snapshot")["data"]["jobs"]][1:]
+        assert [job["id"] for job in jobs] == batch["data"]["ids"]
+        assert [job["sources"] for job in jobs] == [["https://example.com/first"], ["https://example.com/second"]]
+        assert all(job["options"]["audio_format"] == "opus" and job["status"] == "queued" for job in jobs)
+
         name = " AAC settings "
         run_cli("profile", "set", name, "--audio", "aac")
         stored = request("snapshot")["data"]["profiles"][1]
