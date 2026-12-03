@@ -1,0 +1,81 @@
+"""Verify the desktop engine and CLI use the same state through their entry points."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def main():
+    cli, engine = (Path(path).resolve() for path in sys.argv[1:])
+    with tempfile.TemporaryDirectory(prefix="allonsy-desktop-") as directory:
+        env = dict(os.environ, HOME=directory, XDG_STATE_HOME=directory)
+
+        def run_cli(*args):
+            return subprocess.check_output([str(cli), *args], env=env, text=True)
+
+        def request(op, **fields):
+            result = subprocess.run(
+                [str(engine)], input=json.dumps({"op": op, **fields}),
+                capture_output=True, text=True, env=env, check=True,
+            )
+            return json.loads(result.stdout)
+
+        empty = request("snapshot")["data"]
+        assert empty["jobs"] == [] and empty["worker_active"] is False
+        with (Path(directory) / "allonsy" / "runner.lock").open("a") as worker:
+            fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert request("snapshot")["data"]["worker_active"] is True
+        run_cli("queue", "add", "hHAziowW_Vg")
+        first = request("snapshot")["data"]["jobs"][0]["job"]
+        assert first["sources"] == ["hHAziowW_Vg"]
+        assert first["status"] == "queued"
+
+        assert request("profile_save", name="Music", options={"audio_format": "opus"})["ok"]
+        assert run_cli("profile", "list").strip() == "Music"
+        queued = request("enqueue", source=" https://example.com/video ", profile="Music")
+        second = request("snapshot")["data"]["jobs"][1]["job"]
+        assert second["id"] == queued["data"]["id"]
+        assert second["options"]["audio_format"] == "opus"
+        assert "https://example.com/video" in run_cli("queue", "list")
+
+        failed = request("enqueue", source="   ")
+        assert not failed["ok"] and "Enter a video URL" in failed["message"]
+        assert request("subscription_add", name="Videos", source="https://example.com/feed", profile="Music")["ok"]
+        assert "Videos" in run_cli("subscription", "list")
+        assert not request("profile_remove", name="Music")["ok"]
+        assert request("remove", id=second["id"])["ok"]
+        assert len(request("snapshot")["data"]["jobs"]) == 1
+
+        name = " AAC settings "
+        run_cli("profile", "set", name, "--audio", "aac")
+        stored = request("snapshot")["data"]["profiles"][1]
+        assert stored["name"] == name and stored["options"]["audio_format"] == "aac"
+        stored["options"]["rate_limit"] = "2M"
+        assert request("profile_save", **stored)["ok"]
+        assert run_cli("profile", "list").splitlines() == ["Music", name]
+        changed = json.loads(run_cli("profile", "show", name))
+        assert changed["audio_format"] == "aac" and changed["rate_limit"] == "2M"
+
+        response = request(
+            "enqueue", source="hHAziowW_Vg", profile=name,
+            options={"format": "137+bestaudio/137"}, disable_audio_extraction=True,
+        )
+        video = request("snapshot")["data"]["jobs"][-1]["job"]
+        assert video["id"] == response["data"]["id"]
+        assert video["options"]["format"] == "137+bestaudio/137"
+        assert video["options"]["audio_format"] is None and video["options"]["rate_limit"] == "2M"
+        assert request("profile_remove", name=name)["ok"]
+        assert run_cli("profile", "list").splitlines() == ["Music"]
+
+        run_cli("subscription", "add", " Feed ", "https://example.com/feed")
+        assert request("subscription_remove", name=" Feed ")["ok"]
+        assert [sub["name"] for sub in request("snapshot")["data"]["subscriptions"]] == ["Videos"]
+        print("Desktop engine and CLI share queue, profiles, and subscriptions")
+
+
+if __name__ == "__main__":
+    main()

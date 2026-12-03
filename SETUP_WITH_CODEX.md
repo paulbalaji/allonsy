@@ -19,7 +19,9 @@ Please do the work rather than only giving me instructions:
 6. Confirm `yt-dlp-ejs` is installed in the `yt-dlp` uv tool environment.
 7. Confirm `~/.local/bin` is available in a fresh login shell. Use
    `allonsy --help` and `allonsy queue list` as offline CLI checks.
-8. Do not download a test video unless I provide a URL. Report the installed
+8. If I ask for the desktop app, follow the README's desktop build steps and
+   verify that Allonsy.app opens.
+9. Do not download a test video unless I provide a URL. Report the installed
    paths and any remaining manual step.
 
 By default Allonsy selects `bestvideo+bestaudio/best`, losslessly muxes into MKV,

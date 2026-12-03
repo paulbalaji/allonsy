@@ -1,0 +1,134 @@
+#import <Cocoa/Cocoa.h>
+#import <WebKit/WebKit.h>
+
+@interface AllonsyHost : NSObject <NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandlerWithReply>
+@property(nonatomic) NSWindow *window;
+@property(nonatomic) NSURL *page;
+@property(nonatomic) NSURL *engine;
+@end
+
+@implementation AllonsyHost
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    (void)notification;
+    NSBundle *bundle = NSBundle.mainBundle;
+    self.page = [bundle URLForResource:@"index" withExtension:@"html"];
+    self.engine = [[bundle.executableURL URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"allonsy-engine"];
+
+    WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
+    configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    [configuration.userContentController addScriptMessageHandlerWithReply:self
+        contentWorld:WKContentWorld.pageWorld name:@"allonsy"];
+    WKWebView *web = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
+    web.navigationDelegate = self;
+    [web loadFileURL:self.page allowingReadAccessToURL:self.page.URLByDeletingLastPathComponent];
+
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1090, 750)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+        backing:NSBackingStoreBuffered defer:NO];
+    self.window.title = @"Allonsy";
+    self.window.minSize = NSMakeSize(740, 530);
+    self.window.contentView = web;
+    [self.window center];
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+    (void)sender;
+    return YES;
+}
+
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    NSURL *url = navigationAction.request.URL;
+    BOOL allowed = url.isFileURL && [url.path isEqualToString:self.page.path] && navigationAction.targetFrame.isMainFrame;
+    decisionHandler(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+}
+
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message
+    replyHandler:(void (^)(id, NSString *))reply {
+    (void)controller;
+    if (!message.frameInfo.isMainFrame || ![message.frameInfo.request.URL.path isEqualToString:self.page.path] ||
+        ![message.body isKindOfClass:NSDictionary.class]) {
+        reply(nil, @"Invalid desktop request.");
+        return;
+    }
+    if ([message.body[@"op"] isEqual:@"choose_directory"]) {
+        NSOpenPanel *panel = NSOpenPanel.openPanel;
+        panel.canChooseDirectories = YES;
+        panel.canChooseFiles = NO;
+        panel.canCreateDirectories = YES;
+        [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+            reply(@{@"ok": @YES, @"data": result == NSModalResponseOK ? panel.URL.path : NSNull.null}, nil);
+        }];
+        return;
+    }
+
+    NSError *error = nil;
+    NSData *input = [NSJSONSerialization dataWithJSONObject:message.body options:0 error:&error];
+    if (input == nil || input.length > 128 * 1024) {
+        reply(nil, @"The desktop request is too large or invalid.");
+        return;
+    }
+    NSURL *engine = self.engine;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSTask *task = [NSTask new];
+            task.executableURL = engine;
+            NSPipe *request = NSPipe.pipe;
+            NSPipe *response = NSPipe.pipe;
+            task.standardInput = request;
+            task.standardOutput = response;
+            task.standardError = NSFileHandle.fileHandleWithNullDevice;
+            NSError *launchError = nil;
+            if (![task launchAndReturnError:&launchError]) {
+                dispatch_async(dispatch_get_main_queue(), ^{ reply(nil, launchError.localizedDescription); });
+                return;
+            }
+            NSError *ioError = nil;
+            [request.fileHandleForWriting writeData:input error:&ioError];
+            [request.fileHandleForWriting closeFile];
+            NSData *bytes = [response.fileHandleForReading readDataToEndOfFile];
+            [task waitUntilExit];
+            NSString *result = bytes.length > 0 ? [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (result != nil && task.terminationStatus == 0) reply(result, nil);
+                else reply(nil, ioError.localizedDescription ?: @"The Allonsy engine exited before replying.");
+            });
+        }
+    });
+}
+
+@end
+
+static void setupMenu(void) {
+    NSMenu *menu = [NSMenu new];
+    NSMenuItem *appMenu = [NSMenuItem new];
+    [menu addItem:appMenu];
+    appMenu.submenu = [[NSMenu alloc] initWithTitle:@"Allonsy"];
+    [appMenu.submenu addItemWithTitle:@"Quit Allonsy" action:@selector(terminate:) keyEquivalent:@"q"];
+
+    NSMenuItem *editMenu = [NSMenuItem new];
+    [menu addItem:editMenu];
+    editMenu.submenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenu.submenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [editMenu.submenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu.submenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu.submenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu.submenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSApp.mainMenu = menu;
+}
+
+int main(void) {
+    @autoreleasepool {
+        NSApplication *app = NSApplication.sharedApplication;
+        AllonsyHost *host = [AllonsyHost new];
+        app.delegate = host;
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        setupMenu();
+        [app run];
+    }
+    return 0;
+}
