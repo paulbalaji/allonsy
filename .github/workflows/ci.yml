@@ -65,7 +65,7 @@ jobs:
             bundle=Allonsy.app
           fi
           name="allonsy-${platform}-${architecture}"
-          tar -czf "$PWD/zig-out/$name.tar.gz" -C zig-out "$bundle" bin/allonsy
+          tar -czf "$PWD/zig-out/$name.tar.gz" LICENSE -C "$PWD/zig-out" "$bundle" bin/allonsy
           echo "name=$name" >> "$GITHUB_OUTPUT"
       - name: Upload package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -126,6 +126,7 @@ jobs:
         run: |
           New-Item -Type Directory zig-out/Allonsy/cli
           Copy-Item zig-out/bin/allonsy.exe zig-out/Allonsy/cli/
+          Copy-Item LICENSE zig-out/Allonsy/
           Compress-Archive -Path zig-out/Allonsy -DestinationPath zig-out/allonsy-windows-x86_64.zip
       - name: Upload package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

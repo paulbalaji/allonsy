@@ -33,17 +33,21 @@ const Request = struct {
         library_export,
         library_favorite,
         library_tags,
+        backup_save,
+        backup_restore,
     },
     id: ?u64 = null,
     attempt: ?u64 = null,
     source: ?[]const u8 = null,
     output: ?[]const u8 = null,
     tags: []const u8 = "",
+    notes: ?[]const u8 = null,
     enabled: bool = false,
     sources: []const []const u8 = &.{},
     name: ?[]const u8 = null,
     profile: ?[]const u8 = null,
     match_host: ?[]const u8 = null,
+    match_url: ?[]const u8 = null,
     every_hours: u32 = 24,
     options: download.Options = .{},
     disable_audio_extraction: bool = false,
@@ -81,6 +85,7 @@ pub fn main() void {
             error.InvalidFilenameTemplate => "Enter a filename template ending in .%(ext)s. Set the folder separately.",
             error.MissingClipInTemplate => "Include %(section_start)s or %(section_end)s in a filename template for multiple clips.",
             error.MultipleCookieSources => "Choose either a cookie file or a browser profile.",
+            error.InvalidRequestHeader => "Enter one HTTP header per line in Name: Value format.",
             error.MissingName => "Enter a name.",
             error.MissingOutput => "Choose an output file.",
             error.MissingId => "Select an item first.",
@@ -180,18 +185,22 @@ fn act(app: App, request: Request) !void {
         } })),
         .library_import => try checkStatus(try app.library(.{ .import_file = try required(request.source, error.MissingSource) })),
         .library_export => try app.exportLibrary(try required(request.output, error.MissingOutput)),
+        .backup_save => try checkStatus(try app.backup(.{ .save = try required(request.output, error.MissingOutput) })),
+        .backup_restore => try checkStatus(try app.backup(.{ .restore = try required(request.source, error.MissingSource) })),
         .library_favorite => try checkStatus(try app.library(.{ .favorite = .{
             .id = request.id orelse return error.MissingId,
             .enabled = request.enabled,
         } })),
-        .library_tags => try checkStatus(try app.library(.{ .tags = .{
+        .library_tags => try checkStatus(try app.library(.{ .details = .{
             .id = request.id orelse return error.MissingId,
             .tags = request.tags,
+            .notes = request.notes,
         } })),
         .profile_save => try checkStatus(try app.profile(.{ .set = .{
             .name = request.name orelse return error.MissingName,
             .options = request.options,
             .match_host = request.match_host,
+            .match_url = request.match_url,
         } })),
         .profile_remove => try checkStatus(try app.profile(.{ .remove = request.name orelse return error.MissingName })),
         .subscription_add => {
@@ -237,12 +246,14 @@ fn snapshot(app: App, output: *std.Io.Writer) !void {
         runner.close();
         break :check_worker false;
     };
-    const JobView = struct { job: state.Job, progress: ?f64 };
+    const JobView = struct { job: state.Job, progress: ?f64, playlist_position: ?PlaylistPosition };
     const jobs = try app.allocator.alloc(JobView, data.jobs.items.len);
     for (jobs, data.jobs.items) |*view, job| {
+        const log = if (job.status == .running) try readLog(app, job.id, 16 * 1024) else "";
         view.* = .{
             .job = job,
-            .progress = if (job.status == .running) findProgress(try readLog(app, job.id, 4096)) else null,
+            .progress = findProgress(log),
+            .playlist_position = findPlaylistPosition(log),
         };
     }
     try respond(output, .{
@@ -336,9 +347,29 @@ fn findProgress(log: []const u8) ?f64 {
     return null;
 }
 
+const PlaylistPosition = struct { item: u32, total: u32 };
+
+fn findPlaylistPosition(log: []const u8) ?PlaylistPosition {
+    var lines = std.mem.splitBackwardsScalar(u8, log, '\n');
+    const prefix = "[download] Downloading item ";
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "Job #")) return null;
+        if (!std.mem.startsWith(u8, line, prefix)) continue;
+        const payload = std.mem.trimEnd(u8, line[prefix.len..], " \r");
+        const separator = std.mem.indexOf(u8, payload, " of ") orelse continue;
+        const item = std.fmt.parseInt(u32, payload[0..separator], 10) catch continue;
+        const total = std.fmt.parseInt(u32, payload[separator + 4 ..], 10) catch continue;
+        if (item != 0 and item <= total) return .{ .item = item, .total = total };
+    }
+    return null;
+}
+
 test "progress uses the current attempt and ignores unrelated lines" {
     try std.testing.expectEqual(@as(?f64, 42.5), findProgress("Job #3\n[download]  42.5% of 10 MiB\n[download] Destination: test%file.mkv\n"));
     try std.testing.expectEqual(@as(?f64, null), findProgress("[download] 100% of 10 MiB\n\nJob #3\n"));
+    const playlist = "Job #3\n[download] Downloading item 1 of 3\n[download] Downloading item 2 of 3\n[download] 42.5% of 1MiB\n";
+    try std.testing.expectEqual(@as(?PlaylistPosition, .{ .item = 2, .total = 3 }), findPlaylistPosition(playlist));
+    try std.testing.expectEqual(@as(?PlaylistPosition, null), findPlaylistPosition("[download] Downloading item 2 of 3\n\nJob #3\n"));
 }
 
 test "format inspection skips storyboards and retains media with unknown codecs" {

@@ -107,6 +107,9 @@ pub const App = struct {
         var merged = try self.applyProfile(data, name, sources, options);
         merged.output_dir = try paths.destination(self.allocator, self.home, merged.output_dir);
         if (merged.cookies_file) |file| merged.cookies_file = try paths.absolute(self.allocator, self.home, file);
+        if (merged.before_download) |file| merged.before_download = try paths.absolute(self.allocator, self.home, file);
+        if (merged.after_download) |file| merged.after_download = try paths.absolute(self.allocator, self.home, file);
+        if (merged.on_failure) |file| merged.on_failure = try paths.absolute(self.allocator, self.home, file);
         try download.validateOptions(merged);
         return merged;
     }
@@ -118,15 +121,16 @@ pub const App = struct {
                 return self.report("Profile '{s}' does not exist", .{profile_name});
             merged = mergeOptions(data.profiles.items[index].options, options);
         } else {
+            var matched: ?state.Profile = null;
             for (data.profiles.items) |preset| {
-                const host = preset.match_host orelse continue;
                 for (sources) |source| {
-                    if (!sourceMatchesHost(source, host)) break;
+                    if (!sourceMatchesProfile(source, preset)) break;
                 } else {
-                    merged = mergeOptions(preset.options, options);
-                    break;
+                    if (matched == null or preset.match_url != null) matched = preset;
+                    if (preset.match_url != null) break;
                 }
             }
+            if (matched) |preset| merged = mergeOptions(preset.options, options);
         }
         return merged;
     }
@@ -139,6 +143,8 @@ pub const App = struct {
         return .{
             .cookies_file = if (merged.cookies_file) |file| try paths.absolute(self.allocator, self.home, file) else null,
             .cookies_browser = merged.cookies_browser,
+            .headers = merged.headers,
+            .extractor_args = merged.extractor_args,
         };
     }
 
@@ -254,6 +260,7 @@ pub const App = struct {
                     else => return err,
                 };
                 defer runner.close();
+                try self.drainWindowsWorker();
                 const results = try self.jobPath(self.allocator, id, "jsonl");
                 try recordResults(self.allocator, &data, id, results);
                 job.interruption = null;
@@ -310,10 +317,22 @@ pub const App = struct {
     }
 
     fn runnerLock(self: App) !fs.File {
-        return self.store.lockRunner() catch |err| switch (err) {
+        const runner = self.store.lockRunner() catch |err| return switch (err) {
             error.WouldBlock => self.report("A queue worker is already running", .{}),
             else => err,
         };
+        errdefer runner.close();
+        try self.drainWindowsWorker();
+        return runner;
+    }
+
+    fn drainWindowsWorker(self: App) !void {
+        if (builtin.os.tag == .windows) {
+            const key = try self.store.directory.realpathAlloc(self.allocator, ".");
+            defer self.allocator.free(key);
+            const job = try windows.ProcessJob.init(self.allocator, key);
+            job.close();
+        }
     }
 
     fn pendingJobs(self: App, requested: ?[]const u64) ![]const u64 {
@@ -405,14 +424,43 @@ pub const App = struct {
         const output = try paths.destination(allocator, self.home, job.options.output_dir);
         if (!eq(u8, output, "/")) try fs.cwd().makePath(output);
         const running = RunningJob{ .store = self.store, .id = job.id, .attempt = job.attempt };
-        return download.run(allocator, self.env, tools, output, job.sources, job.options, self.stdout, .{
+        const capture: download.Capture = .{
             .log = log,
             .results_path = results_path,
             .stderr = self.stderr,
             .live = self.live_output,
             .control = .{ .context = &running, .read = RunningJob.readInterruption, .applied = interruption },
             .process_group_key = if (builtin.os.tag == .windows) try self.store.directory.realpathAlloc(allocator, ".") else "",
-        });
+        };
+        if (job.options.before_download) |hook| {
+            try log.writeAll("[allonsy] Before download\n");
+            const status = try self.runHook(allocator, hook, job.sources, capture);
+            if (interruption.* != null) return 1;
+            if (status != 0) return status;
+        }
+        const status = try download.run(allocator, self.env, tools, output, job.sources, job.options, self.stdout, capture);
+        if (interruption.* != null) return status;
+        if (status != 0) {
+            if (job.options.on_failure) |hook| {
+                try log.writeAll("[allonsy] After downloader failure\n");
+                const hook_status = self.runHook(allocator, hook, job.sources, capture) catch |err| blk: {
+                    try log.print("allonsy: failure hook: {s}\n", .{@errorName(err)});
+                    break :blk 0;
+                };
+                if (hook_status != 0) try log.print("allonsy: failure hook exited with {d}\n", .{hook_status});
+            }
+            return status;
+        }
+        if (job.options.after_download) |hook| {
+            try log.writeAll("[allonsy] After download\n");
+            return self.runHook(allocator, hook, job.sources, capture);
+        }
+        return status;
+    }
+
+    fn runHook(self: App, allocator: Allocator, executable: []const u8, sources: []const []const u8, capture: download.Capture) !u8 {
+        const argv = try std.mem.concat(allocator, []const u8, &.{ &.{executable}, sources });
+        return download.runHook(allocator, self.env, argv, self.stdout, capture);
     }
 
     fn finishJob(self: App, allocator: Allocator, id: u64, status: u8, interruption: ?download.Interruption, results_path: []const u8) !void {
@@ -459,16 +507,16 @@ pub const App = struct {
                 var options = request.options;
                 if (options.output_dir) |dir| options.output_dir = try paths.absolute(self.allocator, self.home, dir);
                 if (options.cookies_file) |file| options.cookies_file = try paths.absolute(self.allocator, self.home, file);
+                if (options.before_download) |file| options.before_download = try paths.absolute(self.allocator, self.home, file);
+                if (options.after_download) |file| options.after_download = try paths.absolute(self.allocator, self.home, file);
+                if (options.on_failure) |file| options.on_failure = try paths.absolute(self.allocator, self.home, file);
                 try download.validateOptions(options);
-                if (request.match_host) |host| {
-                    if (!validMatchHost(host)) return self.report("Use a hostname such as example.com, without a URL or path", .{});
-                    for (data.profiles.items) |profile_item| {
-                        if (eq(u8, request.name, profile_item.name)) continue;
-                        const existing = profile_item.match_host orelse continue;
-                        if (std.ascii.eqlIgnoreCase(host, existing)) return self.report("Hostname already matches profile '{s}'", .{profile_item.name});
-                    }
+                if (!validProfileMatch(request)) return self.report("Use one hostname or an HTTPS or HTTP URL pattern with an exact hostname and optional * in the path", .{});
+                if (profileConflict(data.profiles.items, request)) |conflict| {
+                    return self.report("Automatic rule already matches profile '{s}'", .{conflict});
                 }
-                const item: state.Profile = .{ .name = request.name, .options = options, .match_host = request.match_host };
+                var item = request;
+                item.options = options;
                 if (indexOfName(state.Profile, data.profiles.items, item.name)) |index| {
                     data.profiles.items[index] = item;
                 } else try data.profiles.append(self.allocator, item);
@@ -605,7 +653,7 @@ pub const App = struct {
 
     pub fn library(self: App, command: cli.LibraryAction) !u8 {
         switch (command) {
-            .export_json => try self.writeLibrary(self.stdout),
+            .export_json => try writeJson(self.stdout, try self.libraryDocument()),
             .list => |query| {
                 const guard = try self.store.lock();
                 defer guard.close();
@@ -629,12 +677,12 @@ pub const App = struct {
                     if (eq(u8, item.path, path)) return 0;
                 }
                 const id = try data.allocateId();
-                try data.media.append(self.allocator, .{ .id = id, .path = path });
+                try data.media.append(self.allocator, .{ .id = id, .path = path, .bytes = info.size });
                 try self.store.save(data);
                 try self.stdout.print("Imported #{d}\n", .{id});
             },
-            .favorite, .tags => {
-                const id = if (command == .favorite) command.favorite.id else command.tags.id;
+            .favorite, .details => {
+                const id = if (command == .favorite) command.favorite.id else command.details.id;
                 const guard = try self.store.lock();
                 defer guard.close();
                 var data = try self.store.load(self.allocator);
@@ -643,15 +691,21 @@ pub const App = struct {
                 if (command == .favorite) {
                     data.media.items[index].favorite = command.favorite.enabled;
                 } else {
-                    var tags: std.ArrayList([]const u8) = .empty;
-                    var pieces = std.mem.splitScalar(u8, command.tags.tags, ',');
-                    while (pieces.next()) |piece| {
-                        const tag = std.mem.trim(u8, piece, " \t\r\n");
-                        if (tag.len == 0 or containsTag(tags.items, tag)) continue;
-                        if (tags.items.len == 20 or tag.len > 80) return self.report("Use up to 20 tags of at most 80 bytes", .{});
-                        try tags.append(self.allocator, tag);
+                    if (command.details.tags) |input| {
+                        var tags: std.ArrayList([]const u8) = .empty;
+                        var pieces = std.mem.splitScalar(u8, input, ',');
+                        while (pieces.next()) |piece| {
+                            const tag = std.mem.trim(u8, piece, " \t\r\n");
+                            if (tag.len == 0 or containsTag(tags.items, tag)) continue;
+                            if (tags.items.len == 20 or tag.len > 80) return self.report("Use up to 20 tags of at most 80 bytes", .{});
+                            try tags.append(self.allocator, tag);
+                        }
+                        data.media.items[index].tags = tags.items;
                     }
-                    data.media.items[index].tags = tags.items;
+                    if (command.details.notes) |input| {
+                        if (input.len > 4096) return self.report("Use a note of at most 4,096 bytes", .{});
+                        data.media.items[index].notes = if (input.len == 0) null else input;
+                    }
                 }
                 try self.store.save(data);
             },
@@ -685,17 +739,117 @@ pub const App = struct {
         return 0;
     }
 
-    fn writeLibrary(self: App, output: *std.Io.Writer) !void {
-        const contents = blk: {
+    fn libraryDocument(self: App) !LibraryDocument {
+        return .{ .media = blk: {
             const guard = try self.store.lock();
             defer guard.close();
             break :blk (try self.store.load(self.allocator)).media.items;
-        };
-        try std.json.Stringify.value(.{ .version = 1, .media = contents }, .{ .whitespace = .indent_2 }, output);
-        try output.writeByte('\n');
+        } };
     }
 
     pub fn exportLibrary(self: App, destination: []const u8) !void {
+        try self.saveJsonFile(destination, try self.libraryDocument());
+    }
+
+    const LibraryDocument = struct { version: u32 = 1, media: []state.Media };
+    const BackupDocument = struct {
+        version: u32 = 1,
+        profiles: []state.Profile,
+        subscriptions: []SavedSubscription,
+        media: []state.Media,
+    };
+    const SavedSubscription = struct { subscription: state.Subscription, archive: ?[]const u8 = null };
+
+    pub fn backup(self: App, operation: cli.BackupAction) !u8 {
+        switch (operation) {
+            .save => |destination| {
+                const runner = try self.runnerLock();
+                defer runner.close();
+                const lock = try self.store.lock();
+                defer lock.close();
+                const data = try self.store.load(self.allocator);
+                const sources = try self.allocator.alloc(SavedSubscription, data.subscriptions.items.len);
+                for (sources, data.subscriptions.items) |*saved, entry| {
+                    saved.* = .{ .subscription = entry };
+                    const archive = try self.subscriptionArchive(entry);
+                    saved.archive = fs.cwd().readFileAlloc(self.allocator, archive, std.math.maxInt(usize)) catch |err| switch (err) {
+                        error.FileNotFound => null,
+                        else => return err,
+                    };
+                }
+                const backup_data: BackupDocument = .{ .profiles = data.profiles.items, .subscriptions = sources, .media = data.media.items };
+                try self.saveJsonFile(destination, backup_data);
+            },
+            .restore => |filename| try self.restoreBackup(filename),
+        }
+        return 0;
+    }
+
+    fn restoreBackup(self: App, filename: []const u8) !void {
+        const input_path = try paths.absolute(self.allocator, self.home, filename);
+        const input = try fs.openFileAbsolute(input_path, .{});
+        defer input.close();
+        var buffer: [4096]u8 = undefined;
+        var reader = input.reader(&buffer);
+        var json = std.json.Reader.init(self.allocator, &reader.interface);
+        defer json.deinit();
+        const payload = try std.json.parseFromTokenSourceLeaky(BackupDocument, self.allocator, &json, .{});
+        if (payload.version != 1) return self.report("Unsupported backup version", .{});
+
+        const worker = try self.runnerLock();
+        defer worker.close();
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        for (payload.profiles) |preset| {
+            if (preset.name.len == 0 or indexOfName(state.Profile, data.profiles.items, preset.name) != null) continue;
+            try download.validateOptions(preset.options);
+            if (!validProfileMatch(preset)) return self.report("Backup has an invalid automatic profile rule", .{});
+            if (profileConflict(data.profiles.items, preset) == null) {
+                var incoming = preset;
+                incoming.options.before_download = null;
+                incoming.options.after_download = null;
+                incoming.options.on_failure = null;
+                try data.profiles.append(self.allocator, incoming);
+            }
+        }
+        for (payload.media) |item| {
+            if (!fs.path.isAbsolute(item.path)) continue;
+            for (data.media.items) |existing| {
+                if (eq(u8, item.path, existing.path)) break;
+            } else {
+                var incoming = item;
+                incoming.id = try data.allocateId();
+                incoming.job_id = null;
+                try data.media.append(self.allocator, incoming);
+            }
+        }
+        for (payload.subscriptions) |saved| {
+            const entry = saved.subscription;
+            if (entry.name.len == 0 or entry.source.len == 0 or entry.every_hours == 0 or
+                indexOfName(state.Subscription, data.subscriptions.items, entry.name) != null) continue;
+            if (entry.profile) |name| {
+                if (indexOfName(state.Profile, data.profiles.items, name) == null) continue;
+            }
+            if (saved.archive) |contents| {
+                const path = try self.subscriptionArchive(entry);
+                const archive = fs.createFileAbsolute(path, .{ .exclusive = true, .mode = 0o600 }) catch |err| switch (err) {
+                    error.PathAlreadyExists => null,
+                    else => return err,
+                };
+                if (archive) |file| {
+                    errdefer fs.deleteFileAbsolute(path) catch {};
+                    defer file.close();
+                    try file.writeAll(contents);
+                    try file.sync();
+                }
+            }
+            try data.subscriptions.append(self.allocator, entry);
+        }
+        try self.store.save(data);
+    }
+
+    fn saveJsonFile(self: App, destination: []const u8, document: anytype) !void {
         const path = try paths.absolute(self.allocator, self.home, destination);
         const file = fs.createFileAbsolute(path, .{ .exclusive = true, .mode = 0o600 }) catch |err| switch (err) {
             error.PathAlreadyExists => return self.report("Choose a new output filename. The selected file already exists.", .{}),
@@ -705,7 +859,7 @@ pub const App = struct {
         defer file.close();
         var buffer: [4096]u8 = undefined;
         var output = file.writerStreaming(&buffer);
-        try self.writeLibrary(&output.interface);
+        try writeJson(&output.interface, document);
         try output.interface.flush();
         try file.sync();
     }
@@ -730,8 +884,14 @@ pub const App = struct {
     }
 };
 
+fn writeJson(output: *std.Io.Writer, document: anytype) !void {
+    try std.json.Stringify.value(document, .{ .whitespace = .indent_2 }, output);
+    try output.writeByte('\n');
+}
+
 fn matchesMedia(item: state.Media, term: []const u8) bool {
     if (std.ascii.indexOfIgnoreCase(item.path, term) != null) return true;
+    if (std.ascii.indexOfIgnoreCase(item.notes orelse "", term) != null) return true;
     for (item.tags) |tag| {
         if (std.ascii.indexOfIgnoreCase(tag, term) != null) return true;
     }
@@ -750,12 +910,64 @@ fn validMatchHost(host: []const u8) bool {
     return true;
 }
 
-fn sourceMatchesHost(source: []const u8, host: []const u8) bool {
-    if (download.isVideoId(source)) return std.ascii.eqlIgnoreCase(host, "youtu.be");
-    const uri = std.Uri.parse(source) catch return false;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return false;
+fn httpUri(value: []const u8) ?std.Uri {
+    const uri = std.Uri.parse(value) catch return null;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return null;
+    return uri;
+}
+
+fn uriPath(uri: std.Uri) []const u8 {
+    return switch (uri.path) {
+        .raw, .percent_encoded => |value| if (value.len == 0) "/" else value,
+    };
+}
+
+fn validProfileMatch(preset: state.Profile) bool {
+    if (preset.match_host) |host| return preset.match_url == null and validMatchHost(host);
+    const uri = httpUri(preset.match_url orelse return true) orelse return false;
+    if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return false;
     var buffer: [253]u8 = undefined;
-    return std.ascii.eqlIgnoreCase(host, uri.getHost(&buffer) catch return false);
+    return validMatchHost(uri.getHost(&buffer) catch return false);
+}
+
+fn profileConflict(profiles: []const state.Profile, preset: state.Profile) ?[]const u8 {
+    for (profiles) |existing| {
+        if (eq(u8, preset.name, existing.name)) continue;
+        if (preset.match_host) |host| {
+            if (std.ascii.eqlIgnoreCase(host, existing.match_host orelse continue)) return existing.name;
+        }
+        if (preset.match_url) |url| {
+            if (eq(u8, url, existing.match_url orelse continue)) return existing.name;
+        }
+    }
+    return null;
+}
+
+fn sourceMatchesProfile(source: []const u8, preset: state.Profile) bool {
+    if (download.isVideoId(source)) return std.ascii.eqlIgnoreCase(preset.match_host orelse return false, "youtu.be");
+    const uri = httpUri(source) orelse return false;
+    var buffer: [253]u8 = undefined;
+    const host = uri.getHost(&buffer) catch return false;
+    if (preset.match_host) |name| return std.ascii.eqlIgnoreCase(name, host);
+    const pattern = httpUri(preset.match_url orelse return false) orelse return false;
+    var pattern_buffer: [253]u8 = undefined;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, pattern.scheme) or uri.port != pattern.port or
+        !std.ascii.eqlIgnoreCase(host, pattern.getHost(&pattern_buffer) catch return false)) return false;
+    return matchesPathPattern(uriPath(uri), uriPath(pattern));
+}
+
+fn matchesPathPattern(path: []const u8, pattern: []const u8) bool {
+    var pieces = std.mem.splitScalar(u8, pattern, '*');
+    const prefix = pieces.next() orelse unreachable;
+    if (pieces.peek() == null) return eq(u8, path, prefix);
+    if (!std.mem.startsWith(u8, path, prefix)) return false;
+    var remaining = path[prefix.len..];
+    while (pieces.next()) |piece| {
+        if (pieces.peek() == null) return std.mem.endsWith(u8, remaining, piece);
+        const found = std.mem.indexOf(u8, remaining, piece) orelse return false;
+        remaining = remaining[found + piece.len ..];
+    }
+    return false;
 }
 
 fn containsTag(tags: []const []const u8, term: []const u8) bool {
@@ -790,7 +1002,7 @@ fn recordResults(allocator: Allocator, data: *state.State, id: u64, results_path
         const stat = fs.cwd().statFile(item) catch continue;
         if (stat.kind != .file) continue;
         const media_id = try data.allocateId();
-        try data.media.append(allocator, .{ .id = media_id, .path = item, .job_id = id });
+        try data.media.append(allocator, .{ .id = media_id, .path = item, .job_id = id, .bytes = stat.size });
         try known.put(allocator, item, data.media.items.len - 1);
     }
 }
@@ -833,6 +1045,12 @@ fn mergeOptions(base: download.Options, overrides: download.Options) download.Op
         .filename = overrides.filename orelse base.filename,
         .cookies_file = if (overrides.cookies_browser != null) overrides.cookies_file else overrides.cookies_file orelse base.cookies_file,
         .cookies_browser = if (overrides.cookies_file != null) overrides.cookies_browser else overrides.cookies_browser orelse base.cookies_browser,
+        .headers = if (overrides.headers.len != 0) overrides.headers else base.headers,
+        .extractor_args = overrides.extractor_args orelse base.extractor_args,
+        .postprocessor_args = overrides.postprocessor_args orelse base.postprocessor_args,
+        .before_download = overrides.before_download orelse base.before_download,
+        .after_download = overrides.after_download orelse base.after_download,
+        .on_failure = overrides.on_failure orelse base.on_failure,
     };
 }
 

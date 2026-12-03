@@ -23,6 +23,7 @@ pub const Profile = struct {
     name: []const u8,
     options: download.Options,
     match_host: ?[]const u8 = null,
+    match_url: ?[]const u8 = null,
 };
 
 pub const Subscription = struct {
@@ -39,6 +40,8 @@ pub const Media = struct {
     job_id: ?u64 = null,
     favorite: bool = false,
     tags: []const []const u8 = &.{},
+    notes: ?[]const u8 = null,
+    bytes: ?u64 = null,
 };
 
 pub const State = struct {

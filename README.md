@@ -73,10 +73,11 @@ The screenshots use sample data.
    playlist items** to select individual entries.
 3. Add jobs and select **Run queue**. Pause, resume, or cancel a running job.
    Requeue failed jobs together and open individual logs.
-4. In **Library**, open, import, or convert a file. Add tags and favorites to find it later.
+4. In **Library**, open, import, or convert a file. Group by folder, add
+   notes and tags, and use favorites to find files later.
 
-**Profiles** save format, destination, and sign-in settings. Add a hostname
-to apply a profile automatically to links from that host. **Subscriptions**
+**Profiles** save format, destination, and sign-in settings. Use a hostname or
+an HTTP(S) URL with `*` in its path to apply settings automatically. **Subscriptions**
 checks saved sources on demand or periodically while the app is open.
 
 The macOS, GTK, and Windows hosts use the same HTML interface and Zig
@@ -155,6 +156,9 @@ entries with `allonsy download --playlist-items 1,3 URL`.
 
 `allonsy download --help` lists format selectors, container and audio-only
 output, subtitle languages, thumbnails, metadata JSON, and rate limits.
+Set a filename template with `--filename`. Use `--cookies-file` or
+`--cookies-from-browser` for sign-in, and `--header`, `--extractor-args`, or
+`--postprocessor-args` for advanced downloads.
 
 ### Queue and library
 
@@ -185,6 +189,7 @@ file index and its tags and favorites as JSON.
 ```shell
 allonsy profile set audio --audio opus -o "$HOME/Music/Downloads"
 allonsy profile set talks --container mp4 --match-host conference.example
+allonsy profile set talks-audio --audio opus --match-url 'https://conference.example/audio/*'
 allonsy download --profile audio hHAziowW_Vg
 allonsy subscription add channel 'https://www.youtube.com/@CHANNEL/videos' --every 24 --profile audio
 allonsy subscription run
@@ -204,6 +209,24 @@ Allonsy stores the queue, library index, profiles, subscription archives, and
 job logs in `$XDG_STATE_HOME/allonsy`, `~/.local/state/allonsy` on macOS/Linux,
 or `%LOCALAPPDATA%\Allonsy` on Windows. Set the same
 `XDG_STATE_HOME` in the scheduler if you use a custom state directory.
+
+### Hooks and backups
+
+Use `--before-download FILE`, `--after-download FILE`, or
+`--on-failure FILE` to run a local executable for a job. Each executable
+receives the source links as separate arguments. `ALLONSY_RESULTS` points to
+the job's output index while the hook runs. Make hooks safe to run again
+when a job is retried or resumed.
+
+```shell
+allonsy backup save allonsy-backup.json
+allonsy backup restore allonsy-backup.json
+```
+
+Backups include profiles, subscriptions and archives, and the library index.
+Restore adds missing profiles, subscriptions, and file entries. Reattach
+local executables after restoring a backup. Keep backup files private if
+your profiles include sign-in settings.
 
 ## Update
 

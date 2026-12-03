@@ -27,6 +27,12 @@ pub const Options = struct {
     filename: ?[]const u8 = null,
     cookies_file: ?[]const u8 = null,
     cookies_browser: ?[]const u8 = null,
+    headers: []const []const u8 = &.{},
+    extractor_args: ?[]const u8 = null,
+    postprocessor_args: ?[]const u8 = null,
+    before_download: ?[]const u8 = null,
+    after_download: ?[]const u8 = null,
+    on_failure: ?[]const u8 = null,
     archive: ?[]const u8 = null,
     inspection: enum { none, formats, playlist, details } = .none,
 };
@@ -172,6 +178,8 @@ fn commandArgs(
     }
     if (options.cookies_file) |file| try argv.appendSlice(allocator, &.{ "--cookies", try expandedArg(child_env, "ALLONSY_YTDLP_COOKIES_PATH", file) });
     if (options.cookies_browser) |browser| try argv.appendSlice(allocator, &.{ "--cookies-from-browser", browser });
+    for (options.headers) |header| try argv.appendSlice(allocator, &.{ "--add-headers", header });
+    if (options.extractor_args) |arguments| try argv.appendSlice(allocator, &.{ "--extractor-args", arguments });
 
     switch (options.inspection) {
         .none => try appendDownloadArgs(allocator, &argv, output_dir, options, results_path, child_env),
@@ -238,6 +246,7 @@ fn appendDownloadArgs(
     if (options.section) |section| try argv.appendSlice(allocator, &.{ "--download-sections", section });
     for (options.sections) |section| try argv.appendSlice(allocator, &.{ "--download-sections", section });
     if (options.rate_limit) |rate| try argv.appendSlice(allocator, &.{ "--limit-rate", rate });
+    if (options.postprocessor_args) |arguments| try argv.appendSlice(allocator, &.{ "--postprocessor-args", arguments });
     if (options.archive) |archive| {
         try argv.appendSlice(allocator, &.{ "--download-archive", try expandedArg(child_env, "ALLONSY_YTDLP_ARCHIVE_PATH", archive) });
     }
@@ -258,6 +267,14 @@ pub fn validateOptions(options: Options) !void {
             std.mem.indexOf(u8, filename, "%(section_end)") == null) return error.MissingClipInTemplate;
     }
     if (options.cookies_file != null and options.cookies_browser != null) return error.MultipleCookieSources;
+    for (options.headers) |header| {
+        const name_end = std.mem.indexOfScalar(u8, header, ':') orelse return error.InvalidRequestHeader;
+        if (name_end == 0 or std.mem.indexOfAny(u8, header, "\x00\r\n") != null) return error.InvalidRequestHeader;
+        for (header[0..name_end]) |character| {
+            if (!std.ascii.isAlphanumeric(character) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", character) == null)
+                return error.InvalidRequestHeader;
+        }
+    }
 }
 
 fn expandedArg(child_env: *std.process.EnvMap, comptime name: []const u8, value: []const u8) ![]const u8 {
@@ -356,6 +373,20 @@ pub fn run(
         try runCaptured(&child, stdout, destination)
     else
         try child.spawnAndWait();
+    return exitCode(term);
+}
+
+pub fn runHook(allocator: Allocator, env: *const std.process.EnvMap, argv: []const []const u8, stdout: *std.Io.Writer, capture: Capture) !u8 {
+    var child_env = try childEnvironment(allocator, env, false);
+    defer child_env.deinit();
+    try child_env.put("ALLONSY_RESULTS", capture.results_path);
+    var child = std.process.Child.init(argv, allocator);
+    child.env_map = &child_env;
+    if (builtin.os.tag == .windows) child.create_no_window = true;
+    return exitCode(try runCaptured(&child, stdout, capture));
+}
+
+fn exitCode(term: std.process.Child.Term) u8 {
     return switch (term) {
         .Exited => |status| status,
         .Signal => |signal| @intCast(@min(255, 128 + signal)),

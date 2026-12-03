@@ -131,8 +131,13 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 #playlist-entries label { display: flex; align-items: center; gap: 10px; font-weight: 500; overflow-wrap: anywhere; }
 .search-row { display: grid; grid-template-columns: minmax(0, 440px) repeat(3, auto); justify-content: start; gap: 7px; margin-bottom: 13px; }
 .search-row label { grid-column: 1 / -1; }
-#library-tag-editor { margin-bottom: 13px; }
-#library-tag-editor .actions { margin-top: 12px; }
+.library-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 13px; }
+.library-toolbar label { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.library-toolbar select { margin: 0; }
+.library-toolbar span, .library-group { color: var(--muted); font: 12px/1.4 var(--mono); }
+.library-group { margin: 0; padding: 9px 15px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+#library-details-editor { margin-bottom: 13px; }
+#library-details-editor .actions { margin-top: 12px; }
 #media .actions { max-width: 58%; }
 #media .favorite-button { font-size: 17px; line-height: 1; padding-inline: 8px; }
 #media .favorite-button[aria-pressed="true"] { color: var(--mint); }

@@ -6,7 +6,8 @@ const composer = $("#composer");
 const sourceField = $("#source");
 const profileEditor = $("#profile-editor");
 const subscriptionForm = $("#subscription-form");
-const tagEditor = $("#library-tag-editor");
+const detailsEditor = $("#library-details-editor");
+const sizeFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 let snapshot = { jobs: [], media: [], profiles: [], subscriptions: [], worker_active: false, destination: "~/Movies" };
 let lastSnapshot = "";
 let refreshing = false;
@@ -15,7 +16,7 @@ let currentLog = null;
 let pendingLinks = [];
 let converting = false;
 let nextAutomaticCheck = 0;
-let taggedFile = null;
+let editingFile = null;
 
 async function request(op, payload = {}) {
   const message = { op, ...payload };
@@ -153,13 +154,14 @@ function render() {
     const rank = ["running", "queued", "paused", "failed", "complete", "cancelled"];
     orderedJobs.sort((left, right) => rank.indexOf(left.job.status) - rank.indexOf(right.job.status));
   }
-  const jobs = orderedJobs.map(({ job, progress }) => {
+  const jobs = orderedJobs.map(({ job, progress, playlist_position }) => {
     const output = mediaByJob.get(String(job.id)) ?? [];
     const source = job.sources[0] ?? `Job ${job.id}`;
     const title = output.length === 1 ? fileName(output[0].path) : source;
     const extra = job.sources.length > 1 ? ` · +${job.sources.length - 1} sources` : "";
     const destination = job.options.output_dir ? ` · ${compactPath(job.options.output_dir)}` : "";
-    const item = row(title, `Job ${job.id}${extra}${destination}`);
+    const entry = playlist_position ? ` · Item ${playlist_position.item}/${playlist_position.total}` : "";
+    const item = row(title, `Job ${job.id}${extra}${destination}${entry}`);
     item.item.classList.add("queue-row");
     const statuses = { queued: "Queued", running: "Running", complete: "Complete", failed: "Failed", paused: "Paused", cancelled: "Cancelled" };
     const interrupted = job.status === "running" && !snapshot.worker_active;
@@ -181,6 +183,7 @@ function render() {
     if (output.length > 1) item.actions.append(button("View files", () => {
       const search = $("#search");
       search.value = "";
+      $("#library-favorites").setAttribute("aria-pressed", "false");
       renderLibrary();
       goTo("library");
       search.focus();
@@ -199,7 +202,7 @@ function render() {
   rows("#jobs", jobs, "Your queue is empty. Add a source above or use allonsy queue add in the terminal.");
 
   const profiles = snapshot.profiles.map(profile => {
-    const detail = [profile.match_host, profile.options.audio_format || profile.options.container, profile.options.format, profile.options.output_dir && compactPath(profile.options.output_dir)].filter(Boolean).join(" · ");
+    const detail = [profile.match_url || profile.match_host, profile.options.audio_format || profile.options.container, profile.options.format, profile.options.output_dir && compactPath(profile.options.output_dir)].filter(Boolean).join(" · ");
     const item = row(profile.name, detail || "Default download settings");
     item.actions.append(button("Edit profile", () => editProfile(profile), { key: `edit-${profile.name}` }),
       button("Remove", () => command("profile_remove", { name: profile.name }, "Profile removed."), { key: `remove-profile-${profile.name}` }));
@@ -233,36 +236,54 @@ function renderLibrary() {
   const query = $("#search").value.trim().toLocaleLowerCase();
   const favorites = $("#library-favorites").getAttribute("aria-pressed") === "true";
   const files = [...snapshot.media].reverse().filter(file => (!favorites || file.favorite) &&
-    [file.path, ...(file.tags ?? [])].some(value => value.toLocaleLowerCase().includes(query)));
-  rows("#media", files.map(file => {
-    const detail = [compactPath(file.path), ...(file.tags ?? [])].join(" · ");
-    const item = row(fileName(file.path), detail);
-    const favorite = button(file.favorite ? "★" : "☆", () => command("library_favorite", { id: file.id, enabled: !file.favorite }), { key: `favorite-${file.id}` });
-    favorite.classList.add("favorite-button");
-    favorite.title = file.favorite ? "Remove favorite" : "Add favorite";
-    favorite.setAttribute("aria-label", favorite.title);
-    favorite.setAttribute("aria-pressed", String(!!file.favorite));
-    item.actions.append(button("Open file", () => command("open", { id: file.id }), { key: `media-${file.id}` }),
-      button("Convert file", () => convertFile(file), { disabled: converting, key: `convert-${file.id}` }),
-      button(!snapshot.platform || snapshot.platform === "macos" ? "Show in Finder" : "Show in folder", () => command("reveal", { id: file.id }), { key: `reveal-${file.id}` }),
-      button("Tags", () => editTags(file), { key: `tags-${file.id}` }), favorite);
-    return item.item;
-  }), query ? "No files match this search." : favorites ? "No favorites yet." : "Completed downloads and imported files will appear here.");
+    [file.path, file.notes ?? "", ...(file.tags ?? [])].some(value => value.toLocaleLowerCase().includes(query)));
+  const groupByFolder = $("#library-group").value === "folder";
+  const groups = new Map();
+  for (const file of files) {
+    const folder = groupByFolder ? file.path.slice(0, Math.max(file.path.lastIndexOf("/"), file.path.lastIndexOf("\\"))) : "";
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder).push(file);
+  }
+  const sizes = files.filter(file => typeof file.bytes === "number");
+  const indexedSize = sizes.length ? sizeFormat.format(sizes.reduce((sum, file) => sum + file.bytes, 0) / 1_000_000) + " MB indexed" : "";
+  $("#library-summary").textContent = [files.length ? files.length + (files.length === 1 ? " file" : " files") : "", indexedSize].filter(Boolean).join(" · ");
+  const items = [...groups.entries()].flatMap(([folder, group]) => {
+    const heading = folder ? [element("h3", "library-group", compactPath(folder))] : [];
+    return [...heading, ...group.map(renderFile)];
+  });
+  rows("#media", items, query ? "No files match this search." : favorites ? "No favorites yet." : "Completed downloads and imported files will appear here.");
 }
 
-function editTags(file) {
-  taggedFile = file;
-  const input = tagEditor.elements.namedItem("tags");
-  $("#library-tag-title").textContent = `Tags for ${fileName(file.path)}`;
+function renderFile(file) {
+  const size = typeof file.bytes === "number" ? sizeFormat.format(file.bytes / 1_000_000) + " MB" : "";
+  const detail = [compactPath(file.path), size, ...(file.tags ?? [])].filter(Boolean).join(" · ");
+  const item = row(fileName(file.path), detail);
+  const favorite = button(file.favorite ? "★" : "☆", () => command("library_favorite", { id: file.id, enabled: !file.favorite }), { key: `favorite-${file.id}` });
+  favorite.classList.add("favorite-button");
+  favorite.title = file.favorite ? "Remove favorite" : "Add favorite";
+  favorite.setAttribute("aria-label", favorite.title);
+  favorite.setAttribute("aria-pressed", String(!!file.favorite));
+  item.actions.append(button("Open file", () => command("open", { id: file.id }), { key: `media-${file.id}` }),
+    button("Convert file", () => convertFile(file), { disabled: converting, key: `convert-${file.id}` }),
+    button(!snapshot.platform || snapshot.platform === "macos" ? "Show in Finder" : "Show in folder", () => command("reveal", { id: file.id }), { key: `reveal-${file.id}` }),
+    button("Details", () => editDetails(file), { key: `tags-${file.id}` }), favorite);
+  return item.item;
+}
+
+function editDetails(file) {
+  editingFile = file;
+  const input = detailsEditor.elements.namedItem("tags");
+  $("#library-details-title").textContent = fileName(file.path);
   input.value = (file.tags ?? []).join(", ");
-  tagEditor.hidden = false;
+  detailsEditor.elements.namedItem("notes").value = file.notes ?? "";
+  detailsEditor.hidden = false;
   input.focus();
 }
 
-function closeTags() {
-  tagEditor.hidden = true;
-  rowControl($("#media"), `tags-${taggedFile?.id}`)?.focus();
-  taggedFile = null;
+function closeDetails() {
+  detailsEditor.hidden = true;
+  rowControl($("#media"), `tags-${editingFile?.id}`)?.focus();
+  editingFile = null;
 }
 
 async function convertFile(file) {
@@ -299,6 +320,10 @@ function getOptions(form) {
     const key = field.dataset.option;
     if (field.type === "checkbox") values[key] = field.checked;
     else if (form === composer && key === "audio_format" && field.value === "inherit") continue;
+    else if (key === "headers") {
+      const headers = field.value.split(/\r?\n/).map(header => header.trim()).filter(Boolean);
+      if (headers.length) values.headers = headers;
+    }
     else if (key === "section") {
       const ranges = field.value.split(/\r?\n/).map(range => range.trim()).filter(Boolean).map(range => `*${range.replace(/^\*/, "")}`);
       if (ranges.length === 1) values.section = ranges[0];
@@ -316,12 +341,14 @@ function editProfile(profile) {
   else delete profileEditor.dataset.profileName;
   name.value = profile?.name ?? "";
   profileEditor.elements.namedItem("match_host").value = profile?.match_host ?? "";
+  profileEditor.elements.namedItem("match_url").value = profile?.match_url ?? "";
   name.readOnly = Boolean(profile);
   $("#profile-editor-title").textContent = profile ? `Edit ${profile.name}` : "New profile";
   showDestination(profileEditor, options.output_dir ?? "");
   for (const field of $$("[data-option]", profileEditor)) {
     const value = options[field.dataset.option];
     if (field.type === "checkbox") field.checked = Boolean(value);
+    else if (field.dataset.option === "headers") field.value = (value ?? []).join("\n");
     else if (field.dataset.option === "section") {
       const ranges = options.sections?.length ? options.sections : value ? [value] : [];
       field.value = ranges.map(range => range.replace(/^\*/, "")).join("\n");
@@ -601,6 +628,7 @@ updateClipboardHint();
 
 for (const control of $$("[data-page]")) control.addEventListener("click", () => goTo(control.dataset.page));
 $("#search").addEventListener("input", renderLibrary);
+$("#library-group").addEventListener("change", renderLibrary);
 $("#library-favorites").addEventListener("click", event => {
   const pressed = event.currentTarget.getAttribute("aria-pressed") === "true";
   event.currentTarget.setAttribute("aria-pressed", String(!pressed));
@@ -622,14 +650,15 @@ $("#library-export").addEventListener("click", async () => {
     notify(error.message ?? String(error), true);
   }
 });
-$("#cancel-library-tags").addEventListener("click", closeTags);
-tagEditor.addEventListener("submit", async event => {
+$("#cancel-library-details").addEventListener("click", closeDetails);
+detailsEditor.addEventListener("submit", async event => {
   event.preventDefault();
-  if (!taggedFile) return;
-  const submit = $("[type=submit]", tagEditor);
+  if (!editingFile) return;
+  const submit = $("[type=submit]", detailsEditor);
   submit.disabled = true;
-  const tags = tagEditor.elements.namedItem("tags").value;
-  if (await command("library_tags", { id: taggedFile.id, tags }, "Tags saved.")) closeTags();
+  const tags = detailsEditor.elements.namedItem("tags").value;
+  const notes = detailsEditor.elements.namedItem("notes").value;
+  if (await command("library_tags", { id: editingFile.id, tags, notes }, "File details saved.")) closeDetails();
   submit.disabled = false;
 });
 function resetSourceSelection(batch = false) {
@@ -665,16 +694,18 @@ sourceField.addEventListener("input", () => {
   if (pendingLinks.length) showPendingLinks([]);
   resetSourceSelection();
 });
-const signInOptions = $$("[data-option=cookies_file], [data-option=cookies_browser]", composer);
+const signInOptions = $$("[data-option=cookies_file], [data-option=cookies_browser], [data-option=headers], [data-option=extractor_args]", composer);
 function inspectionInputs() {
   const result = { source: sourceField.value.trim() };
   const profile = composer.elements.namedItem("profile").value;
   if (profile) result.profile = profile;
-  const cookies = {};
+  const options = {};
+  const configured = getOptions(composer);
   for (const field of signInOptions) {
-    if (field.value.trim()) cookies[field.dataset.option] = field.value.trim();
+    const name = field.dataset.option;
+    if (configured[name]) options[name] = configured[name];
   }
-  if (Object.keys(cookies).length) result.options = cookies;
+  if (Object.keys(options).length) result.options = options;
   return result;
 }
 
@@ -809,14 +840,32 @@ $("#close-log").addEventListener("click", () => {
 });
 
 $("#new-profile").addEventListener("click", () => editProfile());
+$("#backup-save").addEventListener("click", async () => {
+  try {
+    const output = await request("save_file", { name: "allonsy-backup.json" });
+    if (output) await command("backup_save", { output }, "Backup saved.");
+  } catch (error) {
+    notify(error.message ?? String(error), true);
+  }
+});
+$("#backup-restore").addEventListener("click", async () => {
+  try {
+    const source = await request("choose_file");
+    if (source) await command("backup_restore", { source }, "Backup entries added.");
+  } catch (error) {
+    notify(error.message ?? String(error), true);
+  }
+});
 $("#cancel-profile").addEventListener("click", closeProfileEditor);
 profileEditor.addEventListener("submit", async event => {
   event.preventDefault();
   const submit = $("[type=submit]", profileEditor);
   const name = profileEditor.dataset.profileName ?? profileEditor.elements.namedItem("name").value.trim();
   const matchHost = profileEditor.elements.namedItem("match_host").value.trim();
+  const matchUrl = profileEditor.elements.namedItem("match_url").value.trim();
   const payload = { name, options: getOptions(profileEditor) };
   if (matchHost) payload.match_host = matchHost;
+  if (matchUrl) payload.match_url = matchUrl;
   if (!name && profileEditor.dataset.profileName === undefined) return notify("Enter a name.", true);
   submit.disabled = true;
   if (await command("profile_save", payload, "Profile saved.")) closeProfileEditor();

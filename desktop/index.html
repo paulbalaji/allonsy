@@ -108,15 +108,20 @@
       <header><h1>Library</h1><p>Find, organize, and open your media files.</p></header>
       <div class="search-row">
         <label for="search">Search library</label>
-        <input type="search" id="search" placeholder="Search by name, path, or tag">
+        <input type="search" id="search" placeholder="Search by name, tag, or note">
         <button id="library-favorites" type="button" aria-pressed="false">Favorites</button>
         <button id="library-import" type="button">Import file</button>
         <button id="library-export" type="button">Export list</button>
       </div>
-      <form id="library-tag-editor" class="panel auxiliary" hidden>
-        <h2 id="library-tag-title">Edit tags</h2>
+      <div class="library-toolbar">
+        <label>Group by <select id="library-group"><option value="none">None</option><option value="folder">Folder</option></select></label>
+        <span id="library-summary"></span>
+      </div>
+      <form id="library-details-editor" class="panel auxiliary" hidden>
+        <h2 id="library-details-title">Edit file details</h2>
         <label>Tags<input name="tags" placeholder="Field recordings, Coast"></label>
-        <div class="actions"><button type="button" id="cancel-library-tags">Cancel</button><button class="primary" type="submit">Save tags</button></div>
+        <label>Notes<textarea name="notes" rows="3"></textarea></label>
+        <div class="actions"><button type="button" id="cancel-library-details">Cancel</button><button class="primary" type="submit">Save details</button></div>
       </form>
       <div id="media" class="panel rows"></div>
     </section>
@@ -124,7 +129,13 @@
     <section class="page" id="profiles" hidden>
       <header><h1>Profiles</h1><p>Save download settings and apply them to a new job or subscription.</p></header>
       <section class="section">
-        <div class="section-heading"><h2>Saved profiles</h2><button id="new-profile" class="primary">New profile</button></div>
+        <div class="section-heading"><h2>Saved profiles</h2>
+          <div class="actions">
+            <button id="backup-save" type="button">Save backup</button>
+            <button id="backup-restore" type="button">Restore backup</button>
+            <button id="new-profile" class="primary">New profile</button>
+          </div>
+        </div>
         <div id="profile-list" class="panel rows"></div>
       </section>
       <form id="profile-editor" class="panel auxiliary" hidden>
@@ -132,6 +143,7 @@
         <div class="settings-row">
           <label>Profile name<input name="name" required autocomplete="off"></label>
           <label>Apply automatically to hostname<input name="match_host" placeholder="example.com" autocapitalize="off" spellcheck="false"></label>
+          <label>Or match URL path<input name="match_url" placeholder="https://example.com/series/*" autocapitalize="off" spellcheck="false"></label>
           <button data-choose-directory type="button">Choose destination</button>
           <button data-reset-directory type="button" hidden>Reset destination</button>
           <span class="path" data-destination aria-live="polite">Default destination</span>
@@ -190,6 +202,12 @@
         <label>Filename template<input data-option="filename" placeholder="%(title)s [%(id)s].%(ext)s"></label>
         <label>Browser cookies<input data-option="cookies_browser" placeholder="firefox or chrome:Profile 1"></label>
         <label>Cookie file<input data-option="cookies_file" placeholder="~/Downloads/cookies.txt"></label>
+        <label>Request headers<textarea data-option="headers" rows="2" placeholder="Referer: https://example.com/"></textarea></label>
+        <label>Extractor arguments<input data-option="extractor_args"></label>
+        <label>Postprocessor arguments<input data-option="postprocessor_args"></label>
+        <label>Before download executable<input data-option="before_download"></label>
+        <label>After download executable<input data-option="after_download"></label>
+        <label>On downloader failure executable<input data-option="on_failure"></label>
       </div>
     </details>
   </template>

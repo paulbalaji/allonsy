@@ -42,14 +42,13 @@ test("previews pasted and dropped links before adding a batch to the queue", asy
   await expect(page.getByRole("button", { name: "Inspect formats" })).toBeDisabled();
   expect(desktop.calls.map(call => call.op)).toEqual(["paste_links"]);
 
-  const keyboardData = await page.evaluateHandle(value => {
-    const data = new DataTransfer();
-    data.setData("text/plain", value);
-    return data;
-  }, second);
   const navigation = page.getByRole("button", { name: "Downloads", exact: true });
   await navigation.focus();
-  await navigation.dispatchEvent("paste", { clipboardData: keyboardData });
+  await navigation.evaluate((target, link) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", link);
+    target.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  }, second);
   await expect(page.getByLabel("Source", { exact: true })).toHaveValue(second);
   await expect(page.locator("#link-review")).toBeHidden();
   expect(desktop.calls.map(call => call.op)).toEqual(["paste_links"]);

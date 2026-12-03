@@ -65,6 +65,16 @@ def main():
         assert mapped["ok"]
         current = [view["job"] for view in request("snapshot")["data"]["jobs"]][-2:]
         assert [job["options"]["container"] for job in current] == ["webm", None]
+        run_cli("profile", "set", "Path profile", "--match-url", "https://media.example.com/series/*", "--container", "mp4")
+        specific = request("enqueue_batch", sources=[
+            "https://media.example.com/series/one",
+            "https://media.example.com/other",
+            "https://media.example.com@other.example.com/series/one",
+        ])
+        assert specific["ok"]
+        current = [view["job"] for view in request("snapshot")["data"]["jobs"]][-3:]
+        assert [job["options"]["container"] for job in current] == ["mp4", "webm", None]
+        assert request("profile_remove", name="Path profile")["ok"]
         assert request("profile_remove", name="Host profile")["ok"]
 
         name = " AAC settings "
@@ -106,10 +116,24 @@ def main():
         updated = request("snapshot")["data"]["media"][0]
         assert updated["favorite"] and updated["tags"] == ["Coast", "field notes"]
         assert files[0]["path"] in run_cli("library", "list", "field notes")
+        run_cli("library", "note", str(files[0]["id"]), "Recorded at high tide.")
+        assert files[0]["path"] in run_cli("library", "list", "high tide")
         exported = Path(directory) / "library.json"
         assert request("library_export", output=str(exported))["ok"]
         assert json.loads(exported.read_text(encoding="utf-8")) == json.loads(run_cli("library", "export"))
         assert not request("library_export", output=str(exported))["ok"]
+        backup = Path(directory) / "backup.json"
+        run_cli("backup", "save", str(backup))
+        original = env["XDG_STATE_HOME"]
+        env["XDG_STATE_HOME"] = str(Path(directory) / "restored")
+        assert request("backup_restore", source=str(backup))["ok"]
+        assert request("backup_restore", source=str(backup))["ok"]
+        restored = request("snapshot")["data"]
+        assert [profile["name"] for profile in restored["profiles"]] == ["Music"]
+        assert [source["name"] for source in restored["subscriptions"]] == ["Videos"]
+        assert len(restored["media"]) == 1 and restored["media"][0]["tags"] == ["Coast", "field notes"]
+        assert restored["media"][0]["notes"] == "Recorded at high tide."
+        env["XDG_STATE_HOME"] = original
         print("Desktop engine and CLI share queue, profiles, subscriptions, and library")
 
 
