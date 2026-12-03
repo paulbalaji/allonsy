@@ -11,21 +11,28 @@ jobs:
   validate:
     strategy:
       matrix:
-        os: [macos-15, ubuntu-24.04]
+        os: [macos-15, macos-15-intel, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Validate shell syntax
         run: bash -n install.sh
-      - name: Compile Python
-        run: python3 -m py_compile bin/allonsy
+      - name: Set up Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: '0.15.2'
+          use-cache: false
+      - name: Check Zig formatting
+        run: zig fmt --check build.zig build.zig.zon src
+      - name: Build Allonsy
+        run: zig build -Doptimize=ReleaseSafe
       - name: Smoke CLI
         run: |
-          ./bin/allonsy --version
-          ./bin/allonsy --help >/dev/null
-      - name: Run unit tests
-        run: python3 -m unittest discover -s tests -v
+          ./zig-out/bin/allonsy --version
+          ./zig-out/bin/allonsy --help >/dev/null
+      - name: Run tests
+        run: zig build test --summary all
 
   shellcheck:
     runs-on: ubuntu-24.04
