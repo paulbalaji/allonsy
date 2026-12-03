@@ -274,3 +274,5 @@ dependencies have their own licenses and terms.
 Focused issues and pull requests are welcome. This is a small personal project
 maintained on a best-effort basis; there is no guaranteed support or response
 time.
+
+Use Conventional Commit format for pull request titles and commit subjects.

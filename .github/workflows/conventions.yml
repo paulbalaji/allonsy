@@ -1,0 +1,54 @@
+name: Commit conventions
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  conventions:
+    name: Validate PR title and commit subjects
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check Conventional Commit format
+        shell: bash
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          conventional() {
+            [[ "$1" != *$'\n'* ]] && printf '%s\n' "$1" | LC_ALL=C grep -Eq \
+              '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-zA-Z0-9][a-zA-Z0-9._/-]*\))?!?: [^[:space:]].*$'
+          }
+
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            if ! conventional "$PR_TITLE"; then
+              echo 'Use a Conventional Commit PR title such as feat(cli): add a status option.'
+              exit 1
+            fi
+            revisions=("$PR_BASE..$PR_HEAD")
+          elif [[ "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            revisions=(-1 "$GITHUB_SHA")
+          else
+            revisions=("$PUSH_BEFORE..$GITHUB_SHA")
+          fi
+
+          subjects=$(git log --no-merges --format='%h %s' "${revisions[@]}")
+          failed=0
+          while IFS= read -r entry; do
+            if [[ -n "$entry" ]] && ! conventional "${entry#* }"; then
+              printf 'Commit %s needs a Conventional Commit subject.\n' "${entry%% *}"
+              failed=1
+            fi
+          done <<< "$subjects"
+          exit "$failed"
