@@ -26,6 +26,8 @@ def expect_status(url, expected, **request):
 
 def exercise_player(engine, directory, host):
     env = dict(os.environ, HOME=str(directory), XDG_STATE_HOME=str(directory))
+    if os.name != "nt":
+        env["TMPDIR"] = str(directory)
 
     def bridge(op, **fields):
         result = subprocess.run(
@@ -65,8 +67,13 @@ def exercise_player(engine, directory, host):
             try:
                 with urlopen(endpoint + "status", timeout=1):
                     pass
-            except (OSError, URLError):
+            except URLError as error:
+                if isinstance(error.reason, ConnectionRefusedError):
+                    return
+            except ConnectionRefusedError:
                 return
+            except OSError:
+                pass
             time.sleep(0.1)
         raise AssertionError("Playback worker did not shut down")
 
@@ -94,6 +101,11 @@ def exercise_player(engine, directory, host):
         headers, _ = expect_status(endpoint + "status", 200, headers={"Origin": origin})
         assert headers["Access-Control-Allow-Origin"] == origin
         expect_status(endpoint + "status", 404, headers={"Origin": "https://example.com"})
+        headers, _ = expect_status(endpoint + "status", 204, method="OPTIONS", headers={
+            "Origin": origin, "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Private-Network": "true",
+        })
+        assert headers["Access-Control-Allow-Private-Network"] == "true"
         expect_status(endpoint + "media", 416, headers={"Range": "bytes=20000-"})
         expect_status(endpoint + "media", 404, headers={"Host": "localhost"})
         expect_status(endpoint + "../media", 404)
@@ -132,8 +144,12 @@ def exercise_player(engine, directory, host):
             payload = expect_status(endpoint + "media", 200)[1]
             assert (payload[4:8] == b"ftyp" if target == "mp4" else payload.startswith(b"\x1aE\xdf\xa3"))
             assert b"Fixture caption" in expect_status(endpoint + "captions.vtt", 200)[1]
+            if os.name != "nt":
+                preview, = directory.glob("allonsy-preview-*")
+                assert urlsplit(endpoint).path.strip("/") not in preview.name
         finally:
             close_player(endpoint)
+        assert not list(directory.glob("allonsy-preview-*"))
     assert video.read_bytes() == original
     print("Player smoke passed (WAV, seek ranges, MKV remux, MP4 and WebM fallback, subtitles)")
 

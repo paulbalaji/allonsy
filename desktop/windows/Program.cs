@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -21,6 +22,7 @@ internal sealed class DesktopWindow : Form
 {
     private const string Origin = "https://allonsy.test/index.html";
     private const string ClipboardUrl = "UniformResourceLocatorW";
+    private const string ExplorerPolicy = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
     private const string Bridge = """
         (() => {
           const pending = new Map();
@@ -89,7 +91,23 @@ internal sealed class DesktopWindow : Form
 
     private string TrayPreferencePath => Path.Combine(stateDirectory, "close-to-tray");
 
-    private static IntPtr TaskbarWindow => FindWindow("Shell_TrayWnd", null);
+    private static IntPtr TaskbarWindow
+    {
+        get
+        {
+            var taskbar = FindWindow("Shell_TrayWnd", null);
+            if (taskbar == IntPtr.Zero) return IntPtr.Zero;
+            try
+            {
+                return Registry.GetValue(ExplorerPolicy, "NoTrayItemsDisplay", 0) is int hidden && hidden != 0
+                    ? IntPtr.Zero : taskbar;
+            }
+            catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+            {
+                return IntPtr.Zero;
+            }
+        }
+    }
 
     private bool TrayAvailable => tray.Visible && TaskbarWindow != IntPtr.Zero;
 

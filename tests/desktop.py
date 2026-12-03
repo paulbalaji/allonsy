@@ -102,6 +102,8 @@ def main():
         assert run_cli("profile", "list").splitlines() == ["Music"]
 
         run_cli("subscription", "add", " Feed ", "https://example.com/feed")
+        assert request("subscription_active", name=" Feed ", enabled=False)["ok"]
+        assert "Enable checks for subscription ' Feed ' first" in request("subscription_reconcile", name=" Feed ")["message"]
         assert request("subscription_remove", name=" Feed ")["ok"]
         assert [sub["name"] for sub in request("snapshot")["data"]["subscriptions"]] == ["Videos"]
         assert request("subscription_auto_check", enabled=True)["ok"]

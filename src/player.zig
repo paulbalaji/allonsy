@@ -121,14 +121,7 @@ const Session = struct {
 
         var diagnostics: std.Io.Writer.Discarding = .init(&.{});
         const ffmpeg = download.findFfmpeg(arena, self.app.env, &diagnostics.writer) catch return error.PreviewFfmpegMissing;
-        const directory = try std.fmt.allocPrint(arena, "preview-{s}", .{self.secret});
-        const full_dir = try std.fs.path.join(arena, &.{ self.app.store.path, directory });
-        if (builtin.os.tag == .windows) {
-            try std.fs.cwd().makeDir(full_dir);
-        } else {
-            try std.posix.mkdir(full_dir, 0o700);
-        }
-        self.preview_dir = directory;
+        const full_dir = try self.prepareDirectory();
 
         const target = self.target;
         const filename = if (target == .mp4) "preview.mp4" else "preview.webm";
@@ -166,6 +159,31 @@ const Session = struct {
         const args = try std.mem.concat(arena, []const u8, &.{ common, video_codec, scale, format_flags, destination });
         if (!try self.runFfmpeg(args)) return error.PreviewConversionFailed;
         try self.openPreview(preview_path, ffmpeg, full_dir);
+    }
+
+    fn prepareDirectory(self: *Session) ![]const u8 {
+        const allocator = self.app.allocator;
+        const base = if (builtin.os.tag == .windows) blk: {
+            if (self.app.env.get("LOCALAPPDATA")) |local| {
+                if (std.fs.path.isAbsolute(local)) break :blk try std.fs.path.join(allocator, &.{ local, "Temp" });
+            }
+            break :blk self.app.env.get("TEMP") orelse return error.NoTempDirectory;
+        } else self.app.env.get("TMPDIR") orelse "/tmp";
+        if (!std.fs.path.isAbsolute(base)) return error.NoTempDirectory;
+
+        // Temporary directory names may be visible to other local accounts.
+        // Never use the HTTP capability as a filesystem name.
+        var random: [16]u8 = undefined;
+        std.crypto.random.bytes(&random);
+        const name = "allonsy-preview-" ++ std.fmt.bytesToHex(random, .lower);
+        const path = try std.fs.path.join(allocator, &.{ base, name });
+        if (builtin.os.tag == .windows) {
+            try std.fs.cwd().makeDir(path);
+        } else {
+            try std.posix.mkdir(path, 0o700);
+        }
+        self.preview_dir = path;
+        return path;
     }
 
     fn openPreview(self: *Session, preview_path: []const u8, ffmpeg: []const u8, directory: []const u8) !void {
@@ -265,15 +283,11 @@ fn openSubtitle(path: []const u8) ?std.fs.File {
 }
 
 pub fn serve(app: App, id: u64, target: Target, transcode: bool, output: *std.Io.Writer) !void {
-    const path = blk: {
-        const lock = try app.store.lock();
-        defer lock.close();
-        const data = try app.store.load(app.allocator);
-        for (data.media.items) |item| {
-            if (item.id == id) break :blk item.path;
-        }
-        return error.PreviewMediaUnavailable;
+    const item = app.mediaItem(id, false) catch |err| switch (err) {
+        error.Reported => return error.PreviewMediaUnavailable,
+        else => return err,
     };
+    const path = item.path;
     if (!std.fs.path.isAbsolute(path)) return error.PreviewMediaUnavailable;
     const stat = std.fs.cwd().statFile(path) catch return error.PreviewMediaUnavailable;
     if (stat.kind != .file or stat.size == 0) return error.PreviewMediaUnavailable;
@@ -303,7 +317,7 @@ pub fn serve(app: App, id: u64, target: Target, transcode: bool, output: *std.Io
         while (session.clients.load(.acquire) != 0) std.Thread.sleep(10 * std.time.ns_per_ms);
         if (session.state.load(.acquire) == .ready) session.media.close();
         if (session.subtitle) |file| file.close();
-        if (session.preview_dir) |directory| app.store.directory.deleteTree(directory) catch {};
+        if (session.preview_dir) |directory| std.fs.deleteTreeAbsolute(directory) catch {};
     }
     try std.json.Stringify.value(.{ .ok = true, .data = .{ .endpoint = endpoint } }, .{}, output);
     try output.writeByte('\n');

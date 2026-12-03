@@ -78,7 +78,7 @@ open zig-out/Allonsy.app
 
 ## Desktop workflow
 
-![Allonsy Library view with searchable video and audio files and Finder actions](docs/library.png)
+![Allonsy Library showing playback controls, subtitle search, and disk usage](docs/library.png)
 
 The screenshots use sample data.
 
@@ -100,9 +100,10 @@ an HTTP(S) URL with `*` in its path to apply settings automatically. **Subscript
 checks saved sources on demand or periodically while the app is open.
 
 Enable **Keep running in tray** to hide the window when you close it and
-keep automatic checks active. The tray menu shows queue status and offers
-basic queue controls. On Linux, the option appears when your desktop provides
-a compatible tray. Quit from the tray to exit the app.
+keep automatic checks enabled while Allonsy is running. Your desktop can
+throttle background checks. The tray menu shows queue status and offers basic
+queue controls. On Linux, the option appears once a compatible tray is
+available. Quit from the tray to exit the app.
 
 The macOS, GTK, and Windows hosts use the same HTML interface and Zig
 engine. Jobs added from the terminal appear in the desktop queue. Set

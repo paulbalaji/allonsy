@@ -137,6 +137,7 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 .library-toolbar label { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .library-toolbar select { margin: 0; }
 .library-toolbar span, .library-group { color: var(--muted); font: 12px/1.4 var(--mono); }
+.subtitle-search { margin-bottom: 14px; }
 #library-subtitle-search { margin-top: 12px; }
 #library-subtitle-results { padding-left: 20px; }
 #library-subtitle-results li + li { margin-top: 8px; }
