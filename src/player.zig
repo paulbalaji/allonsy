@@ -21,7 +21,12 @@ pub fn open(app: App, id: u64, target: Target, transcode: bool, output: *std.Io.
     process.stdin_behavior = .Pipe;
     process.stdout_behavior = .Pipe;
     process.stderr_behavior = .Ignore;
-    if (builtin.os.tag == .windows) process.create_no_window = true;
+    if (builtin.os.tag == .windows) {
+        // The detached player has its own pipes. Keeping the host's inherited
+        // pipes open would keep the one-shot response from reaching EOF.
+        try @import("windows.zig").isolateStandardPipes();
+        process.create_no_window = true;
+    }
     try process.spawn();
     errdefer _ = process.kill() catch {};
     try process.waitForSpawn();

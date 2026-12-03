@@ -26,8 +26,13 @@ def expect_status(url, expected, **request):
 
 def exercise_player(engine, directory, host):
     env = dict(os.environ, HOME=str(directory), XDG_STATE_HOME=str(directory))
-    if os.name != "nt":
+    if os.name == "nt":
+        env["LOCALAPPDATA"] = str(directory)
+        preview_root = directory / "Temp"
+        preview_root.mkdir()
+    else:
         env["TMPDIR"] = str(directory)
+        preview_root = directory
 
     def bridge(op, **fields):
         result = subprocess.run(
@@ -144,12 +149,11 @@ def exercise_player(engine, directory, host):
             payload = expect_status(endpoint + "media", 200)[1]
             assert (payload[4:8] == b"ftyp" if target == "mp4" else payload.startswith(b"\x1aE\xdf\xa3"))
             assert b"Fixture caption" in expect_status(endpoint + "captions.vtt", 200)[1]
-            if os.name != "nt":
-                preview, = directory.glob("allonsy-preview-*")
-                assert urlsplit(endpoint).path.strip("/") not in preview.name
+            preview, = preview_root.glob("allonsy-preview-*")
+            assert urlsplit(endpoint).path.strip("/") not in preview.name
         finally:
             close_player(endpoint)
-        assert not list(directory.glob("allonsy-preview-*"))
+        assert not list(preview_root.glob("allonsy-preview-*"))
     assert video.read_bytes() == original
     print("Player smoke passed (WAV, seek ranges, MKV remux, MP4 and WebM fallback, subtitles)")
 
