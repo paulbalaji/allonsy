@@ -4,6 +4,7 @@ const cli = @import("cli.zig");
 const download = @import("download.zig");
 const paths = @import("paths.zig");
 const state = @import("state.zig");
+const windows = @import("windows.zig");
 
 const Allocator = std.mem.Allocator;
 const fs = std.fs;
@@ -13,6 +14,40 @@ var worker_signal: std.atomic.Value(u8) = .init(0);
 fn rememberWorkerSignal(signal: c_int) callconv(.c) void {
     worker_signal.store(@intCast(signal), .monotonic);
 }
+
+fn rememberWindowsSignal(event: std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL {
+    // CTRL_C_EVENT and CTRL_BREAK_EVENT both interrupt the current run.
+    if (event != 0 and event != 1) return 0;
+    worker_signal.store(2, .monotonic);
+    return 1;
+}
+
+const WorkerSignals = if (builtin.os.tag == .windows) struct {
+    fn install() !@This() {
+        try std.os.windows.SetConsoleCtrlHandler(rememberWindowsSignal, true);
+        return .{};
+    }
+
+    fn restore(_: @This()) void {
+        std.os.windows.SetConsoleCtrlHandler(rememberWindowsSignal, false) catch {};
+    }
+} else struct {
+    interrupt: std.posix.Sigaction,
+    terminate: std.posix.Sigaction,
+
+    fn install() !@This() {
+        var previous: @This() = undefined;
+        const handler: std.posix.Sigaction = .{ .handler = .{ .handler = rememberWorkerSignal }, .mask = std.mem.zeroes(std.posix.sigset_t), .flags = 0 };
+        std.posix.sigaction(std.posix.SIG.INT, &handler, &previous.interrupt);
+        std.posix.sigaction(std.posix.SIG.TERM, &handler, &previous.terminate);
+        return previous;
+    }
+
+    fn restore(previous: @This()) void {
+        std.posix.sigaction(std.posix.SIG.INT, &previous.interrupt, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &previous.terminate, null);
+    }
+};
 
 pub const App = struct {
     allocator: Allocator,
@@ -208,17 +243,12 @@ pub const App = struct {
 
         const tools = try download.findPrograms(self.allocator, self.env, self.home, self.stderr);
         worker_signal.store(0, .monotonic);
-        const handler: std.posix.Sigaction = .{ .handler = .{ .handler = rememberWorkerSignal }, .mask = std.mem.zeroes(std.posix.sigset_t), .flags = 0 };
-        var old_interrupt: std.posix.Sigaction = undefined;
-        var old_terminate: std.posix.Sigaction = undefined;
-        std.posix.sigaction(std.posix.SIG.INT, &handler, &old_interrupt);
-        std.posix.sigaction(std.posix.SIG.TERM, &handler, &old_terminate);
-        defer {
-            std.posix.sigaction(std.posix.SIG.INT, &old_interrupt, null);
-            std.posix.sigaction(std.posix.SIG.TERM, &old_terminate, null);
+        const signals = try WorkerSignals.install();
+        defer signals.restore();
+        if (builtin.os.tag != .windows) {
+            // Keep the worker lock in yt-dlp if Allonsy is killed before the child exits.
+            _ = try std.posix.fcntl(runner.handle, std.posix.F.SETFD, 0);
         }
-        // Keep the worker lock in yt-dlp if Allonsy is killed before the child exits.
-        _ = try std.posix.fcntl(runner.handle, std.posix.F.SETFD, 0);
         var exit_code: u8 = 0;
         for (ids) |id| {
             if (worker_signal.load(.monotonic) != 0) break;
@@ -534,14 +564,52 @@ pub const App = struct {
                 const data = try self.store.load(self.allocator);
                 for (data.media.items) |item| {
                     if (query) |term| {
-                        if (std.ascii.indexOfIgnoreCase(item.path, term) == null) continue;
+                        if (!matchesMedia(item, term)) continue;
                     }
                     try self.stdout.print("{d}\t{s}\n", .{ item.id, item.path });
                 }
                 return 0;
             },
+            .import_file => |input| {
+                const path = try paths.absolute(self.allocator, self.home, input);
+                const info = try fs.cwd().statFile(path);
+                if (info.kind != .file) return self.report("Choose an existing file", .{});
+                const guard = try self.store.lock();
+                defer guard.close();
+                var data = try self.store.load(self.allocator);
+                for (data.media.items) |item| {
+                    if (eq(u8, item.path, path)) return 0;
+                }
+                const id = try data.allocateId();
+                try data.media.append(self.allocator, .{ .id = id, .path = path });
+                try self.store.save(data);
+                try self.stdout.print("Imported #{d}\n", .{id});
+            },
+            .favorite, .tags => {
+                const id = if (command == .favorite) command.favorite.id else command.tags.id;
+                const guard = try self.store.lock();
+                defer guard.close();
+                var data = try self.store.load(self.allocator);
+                const index = indexOfId(state.Media, data.media.items, id) orelse
+                    return self.report("Library item #{d} does not exist", .{id});
+                if (command == .favorite) {
+                    data.media.items[index].favorite = command.favorite.enabled;
+                } else {
+                    var tags: std.ArrayList([]const u8) = .empty;
+                    var pieces = std.mem.splitScalar(u8, command.tags.tags, ',');
+                    while (pieces.next()) |piece| {
+                        const tag = std.mem.trim(u8, piece, " \t\r\n");
+                        if (tag.len == 0 or containsTag(tags.items, tag)) continue;
+                        if (tags.items.len == 20 or tag.len > 80) return self.report("Use up to 20 tags of at most 80 bytes", .{});
+                        try tags.append(self.allocator, tag);
+                    }
+                    data.media.items[index].tags = tags.items;
+                }
+                try self.store.save(data);
+            },
             .open, .reveal => |id| {
                 const item = try self.mediaItem(id, false);
+                if (builtin.os.tag == .windows) return windows.openPath(self.allocator, item.path, command == .reveal);
                 if (builtin.os.tag == .macos) {
                     const args: []const []const u8 = if (command == .reveal)
                         &.{ "/usr/bin/open", "-R", item.path }
@@ -583,6 +651,21 @@ pub const App = struct {
     }
 };
 
+fn matchesMedia(item: state.Media, term: []const u8) bool {
+    if (std.ascii.indexOfIgnoreCase(item.path, term) != null) return true;
+    for (item.tags) |tag| {
+        if (std.ascii.indexOfIgnoreCase(tag, term) != null) return true;
+    }
+    return false;
+}
+
+fn containsTag(tags: []const []const u8, term: []const u8) bool {
+    for (tags) |tag| {
+        if (std.ascii.eqlIgnoreCase(tag, term)) return true;
+    }
+    return false;
+}
+
 fn recordResults(allocator: Allocator, data: *state.State, id: u64, results_path: []const u8) !void {
     const file = fs.openFileAbsolute(results_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return,
@@ -592,20 +675,24 @@ fn recordResults(allocator: Allocator, data: *state.State, id: u64, results_path
     // A path byte can expand to six bytes when JSON-escaped.
     var buffer: [6 * fs.max_path_bytes + 4]u8 = undefined;
     var reader = file.readerStreaming(&buffer);
-    var known: std.StringHashMapUnmanaged(void) = .empty;
+    var known: std.StringHashMapUnmanaged(usize) = .empty;
     defer known.deinit(allocator);
-    for (data.media.items) |media| try known.put(allocator, media.path, {});
+    for (data.media.items, 0..) |media, index| try known.put(allocator, media.path, index);
     while (try reader.interface.takeDelimiter('\n')) |line| {
         const item = std.json.parseFromSliceLeaky([]const u8, allocator, line, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,
         };
-        if (!fs.path.isAbsolute(item) or known.contains(item)) continue;
+        if (!fs.path.isAbsolute(item)) continue;
+        if (known.get(item)) |index| {
+            if (data.media.items[index].job_id == null) data.media.items[index].job_id = id;
+            continue;
+        }
         const stat = fs.cwd().statFile(item) catch continue;
         if (stat.kind != .file) continue;
         const media_id = try data.allocateId();
         try data.media.append(allocator, .{ .id = media_id, .path = item, .job_id = id });
-        try known.put(allocator, item, {});
+        try known.put(allocator, item, data.media.items.len - 1);
     }
 }
 
@@ -653,6 +740,7 @@ fn mergeOptions(base: download.Options, overrides: download.Options) download.Op
 pub fn runProcess(allocator: Allocator, env: *const std.process.EnvMap, args: []const []const u8) !u8 {
     var child = std.process.Child.init(args, allocator);
     child.env_map = env;
+    if (builtin.os.tag == .windows) child.create_no_window = true;
     return switch (try child.spawnAndWait()) {
         .Exited => |status| status,
         .Signal => |signal| @intCast(@min(128 + signal, 255)),
@@ -716,7 +804,7 @@ test "partial failure records playable results and retry keeps one library entry
         try std.testing.expectEqual(state.Status.failed, data.jobs.items[0].status);
         try std.testing.expectEqual(@as(?u8, 7), data.jobs.items[0].exit_code);
         try std.testing.expectEqual(@as(usize, 1), data.media.items.len);
-        try std.testing.expectEqual(id, data.media.items[0].job_id);
+        try std.testing.expectEqual(@as(?u64, id), data.media.items[0].job_id);
         try std.testing.expectEqualStrings("Fake clip.mkv", fs.path.basename(data.media.items[0].path));
     }
     try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "fixture failure") != null);

@@ -1,6 +1,5 @@
 """Verify the desktop engine and CLI use the same state through their entry points."""
 
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -15,20 +14,22 @@ def main():
         env = dict(os.environ, HOME=directory, XDG_STATE_HOME=directory)
 
         def run_cli(*args):
-            return subprocess.check_output([str(cli), *args], env=env, text=True)
+            return subprocess.check_output([str(cli), *args], env=env, encoding="utf-8")
 
         def request(op, **fields):
             result = subprocess.run(
                 [str(engine)], input=json.dumps({"op": op, **fields}),
-                capture_output=True, text=True, env=env, check=True,
+                capture_output=True, encoding="utf-8", env=env, check=True,
             )
             return json.loads(result.stdout)
 
         empty = request("snapshot")["data"]
         assert empty["jobs"] == [] and empty["worker_active"] is False
-        with (Path(directory) / "allonsy" / "runner.lock").open("a") as worker:
-            fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            assert request("snapshot")["data"]["worker_active"] is True
+        if os.name != "nt":
+            import fcntl
+            with (Path(directory) / "allonsy" / "runner.lock").open("a") as worker:
+                fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert request("snapshot")["data"]["worker_active"] is True
         run_cli("queue", "add", "hHAziowW_Vg")
         first = request("snapshot")["data"]["jobs"][0]["job"]
         assert first["sources"] == ["hHAziowW_Vg"]
@@ -84,7 +85,22 @@ def main():
         run_cli("subscription", "add", " Feed ", "https://example.com/feed")
         assert request("subscription_remove", name=" Feed ")["ok"]
         assert [sub["name"] for sub in request("snapshot")["data"]["subscriptions"]] == ["Videos"]
-        print("Desktop engine and CLI share queue, profiles, and subscriptions")
+        assert request("subscription_auto_check", enabled=True)["ok"]
+        assert request("snapshot")["data"]["auto_check_subscriptions"] is True
+
+        path = Path(directory) / "Imported résumé.mp4"
+        path.write_bytes(b"fixture")
+        run_cli("library", "import", str(path))
+        assert request("library_import", source=str(path))["ok"]
+        files = request("snapshot")["data"]["media"]
+        assert len(files) == 1
+        assert Path(files[0]["path"]) == path and files[0]["job_id"] is None
+        assert request("library_tags", id=files[0]["id"], tags=" Coast, field notes, coast ")["ok"]
+        run_cli("library", "favorite", str(files[0]["id"]), "on")
+        updated = request("snapshot")["data"]["media"][0]
+        assert updated["favorite"] and updated["tags"] == ["Coast", "field notes"]
+        assert str(path) in run_cli("library", "list", "field notes")
+        print("Desktop engine and CLI share queue, profiles, subscriptions, and library")
 
 
 if __name__ == "__main__":

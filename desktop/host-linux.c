@@ -72,8 +72,9 @@ static void clipboard_text(GtkClipboard *clipboard, const gchar *text, gpointer 
 
 static void choose_path(Host *host, Reply *reply, JSCValue *message, GtkFileChooserAction action) {
     const gboolean save = action == GTK_FILE_CHOOSER_ACTION_SAVE;
+    const char *title = save ? "Save converted file" : action == GTK_FILE_CHOOSER_ACTION_OPEN ? "Import a file" : "Choose destination";
     GtkFileChooserNative *dialog = gtk_file_chooser_native_new(
-        save ? "Save converted file" : "Choose destination", host->window, action, save ? "Save" : "Choose", "Cancel");
+        title, host->window, action, save ? "Save" : "Choose", "Cancel");
     GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
     if (save) {
         g_autoptr(JSCValue) name = jsc_value_object_get_property(message, "name");
@@ -122,6 +123,8 @@ static gboolean received_message(WebKitUserContentManager *manager, JSCValue *va
         gtk_clipboard_request_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), clipboard_text, reply);
     } else if (g_strcmp0(op, "choose_directory") == 0) {
         choose_path(host, reply, value, GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER);
+    } else if (g_strcmp0(op, "choose_file") == 0) {
+        choose_path(host, reply, value, GTK_FILE_CHOOSER_ACTION_OPEN);
     } else if (g_strcmp0(op, "save_file") == 0) {
         choose_path(host, reply, value, GTK_FILE_CHOOSER_ACTION_SAVE);
     } else {

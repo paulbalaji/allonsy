@@ -6,6 +6,7 @@ const composer = $("#composer");
 const sourceField = $("#source");
 const profileEditor = $("#profile-editor");
 const subscriptionForm = $("#subscription-form");
+const tagEditor = $("#library-tag-editor");
 let snapshot = { jobs: [], media: [], profiles: [], subscriptions: [], worker_active: false, destination: "~/Movies" };
 let lastSnapshot = "";
 let refreshing = false;
@@ -14,9 +15,11 @@ let currentLog = null;
 let pendingLinks = [];
 let converting = false;
 let nextAutomaticCheck = 0;
+let taggedFile = null;
 
 async function request(op, payload = {}) {
-  const result = await window.webkit.messageHandlers.allonsy.postMessage({ op, ...payload });
+  const message = { op, ...payload };
+  const result = await (window.allonsyRequest ? window.allonsyRequest(message) : window.webkit.messageHandlers.allonsy.postMessage(message));
   const response = typeof result === "string" ? JSON.parse(result) : result;
   if (!response.ok) throw new Error(response.message);
   return response.data;
@@ -115,11 +118,13 @@ function rows(selector, children, empty) {
 }
 
 function fileName(path) {
-  return path.split("/").pop() || path;
+  return path.split(/[\\/]/).pop() || path;
 }
 
 function compactPath(path) {
-  return snapshot.home && path.startsWith(`${snapshot.home}/`) ? `~${path.slice(snapshot.home.length)}` : path;
+  if (!snapshot.home) return path;
+  const separator = snapshot.platform === "windows" ? "\\" : "/";
+  return path.startsWith(`${snapshot.home}${separator}`) ? `~${path.slice(snapshot.home.length)}` : path;
 }
 
 function render() {
@@ -218,14 +223,35 @@ function fillProfiles() {
 
 function renderLibrary() {
   const query = $("#search").value.trim().toLocaleLowerCase();
-  const files = [...snapshot.media].reverse().filter(file => file.path.toLocaleLowerCase().includes(query));
+  const favorites = $("#library-favorites").getAttribute("aria-pressed") === "true";
+  const files = [...snapshot.media].reverse().filter(file => (!favorites || file.favorite) &&
+    [file.path, ...(file.tags ?? [])].some(value => value.toLocaleLowerCase().includes(query)));
   rows("#media", files.map(file => {
-    const item = row(fileName(file.path), compactPath(file.path));
+    const detail = [compactPath(file.path), ...(file.tags ?? [])].join(" · ");
+    const item = row(fileName(file.path), detail);
+    const favorite = button(file.favorite ? "Remove favorite" : "Favorite", () => command("library_favorite", { id: file.id, enabled: !file.favorite }), { key: `favorite-${file.id}` });
+    favorite.setAttribute("aria-pressed", String(!!file.favorite));
     item.actions.append(button("Open file", () => command("open", { id: file.id }), { key: `media-${file.id}` }),
       button("Convert file", () => convertFile(file), { disabled: converting, key: `convert-${file.id}` }),
-      button(snapshot.platform === "linux" ? "Show in folder" : "Show in Finder", () => command("reveal", { id: file.id }), { key: `reveal-${file.id}` }));
+      button(!snapshot.platform || snapshot.platform === "macos" ? "Show in Finder" : "Show in folder", () => command("reveal", { id: file.id }), { key: `reveal-${file.id}` }),
+      button("Tags", () => editTags(file), { key: `tags-${file.id}` }), favorite);
     return item.item;
-  }), query ? "No files match this search." : "Completed downloads will appear here.");
+  }), query ? "No files match this search." : favorites ? "No favorites yet." : "Completed downloads and imported files will appear here.");
+}
+
+function editTags(file) {
+  taggedFile = file;
+  const input = tagEditor.elements.namedItem("tags");
+  $("#library-tag-title").textContent = `Tags for ${fileName(file.path)}`;
+  input.value = (file.tags ?? []).join(", ");
+  tagEditor.hidden = false;
+  input.focus();
+}
+
+function closeTags() {
+  tagEditor.hidden = true;
+  rowControl($("#media"), `tags-${taggedFile?.id}`)?.focus();
+  taggedFile = null;
 }
 
 async function convertFile(file) {
@@ -438,40 +464,42 @@ $("#clear-links").addEventListener("click", () => {
   sourceField.dispatchEvent(new Event("input"));
   sourceField.focus();
 });
-$("#downloads").addEventListener("paste", event => {
+const downloadsPage = $("#downloads");
+document.addEventListener("paste", event => {
+  if (downloadsPage.hidden) return;
   if (event.target !== sourceField && event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
-  const links = linksIn(event.clipboardData?.getData("text/plain") ?? "");
-  if (event.target === sourceField && links.length <= 1) return;
+  const text = event.clipboardData?.getData("text/uri-list") || event.clipboardData?.getData("text/plain") || "";
+  const links = linksIn(text);
+  if (event.target === sourceField && links.length === 1 && text.trim() === links[0]) return;
   if (!links.length) return;
   event.preventDefault();
   stageLinks(links);
 });
-const downloadsPage = $("#downloads");
 let dragDepth = 0;
 function isLinkDrag(event) {
   const types = [...(event.dataTransfer?.types ?? [])];
   return types.includes("text/uri-list") || types.includes("text/plain");
 }
-downloadsPage.addEventListener("dragenter", event => {
-  if (!isLinkDrag(event)) return;
+document.addEventListener("dragenter", event => {
+  if (downloadsPage.hidden || !isLinkDrag(event)) return;
   event.preventDefault();
   dragDepth++;
   composer.classList.add("accepting-drop");
 });
-downloadsPage.addEventListener("dragleave", () => {
+document.addEventListener("dragleave", () => {
   dragDepth = Math.max(0, dragDepth - 1);
   if (!dragDepth) composer.classList.remove("accepting-drop");
 });
-downloadsPage.addEventListener("dragover", event => {
-  if (!isLinkDrag(event)) return;
+document.addEventListener("dragover", event => {
+  if (downloadsPage.hidden || !isLinkDrag(event)) return;
   event.preventDefault();
   event.dataTransfer.dropEffect = "copy";
 });
-downloadsPage.addEventListener("drop", event => {
+document.addEventListener("drop", event => {
   event.preventDefault();
   dragDepth = 0;
   composer.classList.remove("accepting-drop");
-  if (!isLinkDrag(event)) return;
+  if (downloadsPage.hidden || !isLinkDrag(event)) return;
   const text = event.dataTransfer.getData("text/uri-list") || event.dataTransfer.getData("text/plain");
   stageLinks(linksIn(text));
 });
@@ -480,6 +508,29 @@ updateClipboardHint();
 
 for (const control of $$("[data-page]")) control.addEventListener("click", () => goTo(control.dataset.page));
 $("#search").addEventListener("input", renderLibrary);
+$("#library-favorites").addEventListener("click", event => {
+  const pressed = event.currentTarget.getAttribute("aria-pressed") === "true";
+  event.currentTarget.setAttribute("aria-pressed", String(!pressed));
+  renderLibrary();
+});
+$("#library-import").addEventListener("click", async () => {
+  try {
+    const source = await request("choose_file");
+    if (source) await command("library_import", { source }, "File added to library.");
+  } catch (error) {
+    notify(error.message ?? String(error), true);
+  }
+});
+$("#cancel-library-tags").addEventListener("click", closeTags);
+tagEditor.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!taggedFile) return;
+  const submit = $("[type=submit]", tagEditor);
+  submit.disabled = true;
+  const tags = tagEditor.elements.namedItem("tags").value;
+  if (await command("library_tags", { id: taggedFile.id, tags }, "Tags saved.")) closeTags();
+  submit.disabled = false;
+});
 function resetSourceSelection(batch = false) {
   if (playlistPreviewSource && (sourceField.value.trim() !== playlistPreviewSource || batch)) {
     $("#playlist-selection").hidden = true;

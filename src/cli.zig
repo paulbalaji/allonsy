@@ -83,6 +83,9 @@ pub const QueueAction = union(enum) {
 
 pub const LibraryAction = union(enum) {
     list: ?[]const u8,
+    import_file: []const u8,
+    favorite: struct { id: u64, enabled: bool },
+    tags: struct { id: u64, tags: []const u8 },
     open: u64,
     reveal: u64,
     forget: u64,
@@ -132,6 +135,9 @@ const Operation = enum {
     queue_remove,
     queue_log,
     library_list,
+    library_import,
+    library_favorite,
+    library_tags,
     library_open,
     library_reveal,
     library_forget,
@@ -213,6 +219,9 @@ const queue_commands = [_]Command{
 };
 const library_commands = [_]Command{
     .{ .usage = "list [QUERY]", .operation = .library_list, .arity = .optional },
+    .{ .usage = "import FILE", .operation = .library_import, .arity = .one },
+    .{ .usage = "favorite ID on|off", .operation = .library_favorite, .arity = .two },
+    .{ .usage = "tags ID TAGS", .operation = .library_tags, .arity = .two },
     .{ .usage = "open ID", .operation = .library_open, .arity = .one },
     .{ .usage = "reveal ID", .operation = .library_reveal, .arity = .one },
     .{ .usage = "forget ID", .operation = .library_forget, .arity = .one },
@@ -455,6 +464,12 @@ fn makeAction(
         .queue_remove => .{ .queue = .{ .remove = try parsePositiveInt(args[0]) } },
         .queue_log => .{ .queue = .{ .log = try parsePositiveInt(args[0]) } },
         .library_list => .{ .library = .{ .list = if (args.len == 0) null else args[0] } },
+        .library_import => .{ .library = .{ .import_file = args[0] } },
+        .library_favorite => .{ .library = .{ .favorite = .{
+            .id = try parsePositiveInt(args[0]),
+            .enabled = if (std.mem.eql(u8, args[1], "on")) true else if (std.mem.eql(u8, args[1], "off")) false else return .{ .invalid = "favorite expects on or off" },
+        } } },
+        .library_tags => .{ .library = .{ .tags = .{ .id = try parsePositiveInt(args[0]), .tags = args[1] } } },
         .library_open => .{ .library = .{ .open = try parsePositiveInt(args[0]) } },
         .library_reveal => .{ .library = .{ .reveal = try parsePositiveInt(args[0]) } },
         .library_forget => .{ .library = .{ .forget = try parsePositiveInt(args[0]) } },

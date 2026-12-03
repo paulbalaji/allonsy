@@ -71,11 +71,12 @@
         }
         return;
     }
-    if ([message.body[@"op"] isEqual:@"choose_directory"]) {
+    BOOL chooseDirectory = [message.body[@"op"] isEqual:@"choose_directory"];
+    if (chooseDirectory || [message.body[@"op"] isEqual:@"choose_file"]) {
         NSOpenPanel *panel = NSOpenPanel.openPanel;
-        panel.canChooseDirectories = YES;
-        panel.canChooseFiles = NO;
-        panel.canCreateDirectories = YES;
+        panel.canChooseDirectories = chooseDirectory;
+        panel.canChooseFiles = !chooseDirectory;
+        panel.canCreateDirectories = chooseDirectory;
         [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
             reply(@{@"ok": @YES, @"data": result == NSModalResponseOK ? panel.URL.path : NSNull.null}, nil);
         }];

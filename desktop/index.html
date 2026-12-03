@@ -80,8 +80,18 @@
     </section>
 
     <section class="page" id="library" hidden>
-      <header><h1>Library</h1><p>Find and open files downloaded with Allonsy.</p></header>
-      <div class="search-row"><label for="search">Search library</label><input type="search" id="search" placeholder="Search by file name or path"></div>
+      <header><h1>Library</h1><p>Find, organize, and open your media files.</p></header>
+      <div class="search-row">
+        <label for="search">Search library</label>
+        <input type="search" id="search" placeholder="Search by name, path, or tag">
+        <button id="library-favorites" type="button" aria-pressed="false">Favorites</button>
+        <button id="library-import" type="button">Import file</button>
+      </div>
+      <form id="library-tag-editor" class="panel auxiliary" hidden>
+        <h2 id="library-tag-title">Edit tags</h2>
+        <label>Tags<input name="tags" placeholder="Field recordings, Coast"></label>
+        <div class="actions"><button type="button" id="cancel-library-tags">Cancel</button><button class="primary" type="submit">Save tags</button></div>
+      </form>
       <div id="media" class="panel rows"></div>
     </section>
 

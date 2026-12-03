@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const download = @import("download.zig");
 
 const schema_version = 1;
@@ -34,7 +35,9 @@ pub const Subscription = struct {
 pub const Media = struct {
     id: u64,
     path: []const u8,
-    job_id: u64,
+    job_id: ?u64 = null,
+    favorite: bool = false,
+    tags: []const []const u8 = &.{},
 };
 
 pub const State = struct {
@@ -95,12 +98,16 @@ pub const Store = struct {
             try std.fs.path.join(allocator, &.{ xdg_state_home, "allonsy" })
         else fallback: {
             if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
+            if (builtin.os.tag == .windows) {
+                const local = env.get("LOCALAPPDATA") orelse try std.fs.path.join(allocator, &.{ home, "AppData", "Local" });
+                break :fallback try std.fs.path.join(allocator, &.{ local, "Allonsy" });
+            }
             break :fallback try std.fs.path.join(allocator, &.{ home, ".local", "state", "allonsy" });
         };
         errdefer allocator.free(path);
 
         try std.fs.cwd().makePath(std.fs.path.dirname(path).?);
-        std.posix.mkdir(path, 0o700) catch |err| switch (err) {
+        (if (builtin.os.tag == .windows) std.fs.cwd().makeDir(path) else std.posix.mkdir(path, 0o700)) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
         };
@@ -167,6 +174,7 @@ pub const Store = struct {
         try output.flush();
         try output.file_writer.file.sync();
         try output.renameIntoPlace();
+        if (builtin.os.tag == .windows) return;
         switch (std.posix.errno(std.c.fsync(self.directory.fd))) {
             .SUCCESS, .INVAL, .OPNOTSUPP => {},
             .IO => return error.InputOutput,

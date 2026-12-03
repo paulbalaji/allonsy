@@ -28,11 +28,15 @@ const Request = struct {
         subscription_run,
         subscription_auto_check,
         convert,
+        library_import,
+        library_favorite,
+        library_tags,
     },
     id: ?u64 = null,
     attempt: ?u64 = null,
     source: ?[]const u8 = null,
     output: ?[]const u8 = null,
+    tags: []const u8 = "",
     enabled: bool = false,
     sources: []const []const u8 = &.{},
     name: ?[]const u8 = null,
@@ -157,6 +161,15 @@ fn act(app: App, request: Request) !void {
         .convert => try checkStatus(try app.library(.{ .convert = .{
             .id = request.id orelse return error.MissingId,
             .output = try required(request.output, error.MissingOutput),
+        } })),
+        .library_import => try checkStatus(try app.library(.{ .import_file = try required(request.source, error.MissingSource) })),
+        .library_favorite => try checkStatus(try app.library(.{ .favorite = .{
+            .id = request.id orelse return error.MissingId,
+            .enabled = request.enabled,
+        } })),
+        .library_tags => try checkStatus(try app.library(.{ .tags = .{
+            .id = request.id orelse return error.MissingId,
+            .tags = request.tags,
         } })),
         .profile_save => try checkStatus(try app.profile(.{ .set = .{
             .name = request.name orelse return error.MissingName,

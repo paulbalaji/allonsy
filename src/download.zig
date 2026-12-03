@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const windows = @import("windows.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -52,7 +53,7 @@ pub fn findPrograms(
     home: []const u8,
     stderr: *std.Io.Writer,
 ) !Programs {
-    const installed_yt_dlp = try std.fs.path.join(allocator, &.{ home, ".local", "bin", "yt-dlp" });
+    const installed_yt_dlp = try std.fs.path.join(allocator, &.{ home, ".local", "bin", if (builtin.os.tag == .windows) "yt-dlp.exe" else "yt-dlp" });
     const path = searchPath(env);
     return .{
         .yt_dlp = try requireProgram(allocator, "yt-dlp", &.{installed_yt_dlp}, path, stderr),
@@ -60,7 +61,7 @@ pub fn findPrograms(
         .deno = try requireProgram(allocator, "deno", &.{
             "/opt/homebrew/bin/deno",
             "/usr/local/bin/deno",
-        }, if (builtin.os.tag == .linux) path else null, stderr),
+        }, if (builtin.os.tag == .macos) null else path, stderr),
     };
 }
 
@@ -72,7 +73,7 @@ pub fn findFfmpeg(allocator: Allocator, env: *const std.process.EnvMap, stderr: 
 }
 
 fn searchPath(env: *const std.process.EnvMap) []const u8 {
-    return env.get("PATH") orelse "/bin:/usr/bin";
+    return env.get("PATH") orelse if (builtin.os.tag == .windows) "" else "/bin:/usr/bin";
 }
 
 fn requireProgram(
@@ -103,12 +104,15 @@ fn findExecutable(
 
     const path = search_path orelse return null;
     if (path.len == 0) return null;
-    var entries = std.mem.splitScalar(u8, path, ':');
+    const executable_name = if (builtin.os.tag == .windows) try std.mem.concat(allocator, u8, &.{ name, ".exe" }) else name;
+    defer if (builtin.os.tag == .windows) allocator.free(executable_name);
+    var entries = std.mem.splitScalar(u8, path, std.fs.path.delimiter);
     while (entries.next()) |entry| {
         // An empty component denotes the working directory. Include the slash
         // so the child starts the selected executable without another PATH lookup.
         const directory = if (entry.len == 0) "." else entry;
-        const candidate = try std.fs.path.join(allocator, &.{ directory, name });
+        if (builtin.os.tag == .windows and !std.fs.path.isAbsolute(directory)) continue;
+        const candidate = try std.fs.path.join(allocator, &.{ directory, executable_name });
         if (isExecutable(candidate)) return candidate;
         allocator.free(candidate);
     }
@@ -118,6 +122,7 @@ fn findExecutable(
 fn isExecutable(path: []const u8) bool {
     const stat = std.fs.cwd().statFile(path) catch return false;
     if (stat.kind != .file) return false;
+    if (builtin.os.tag == .windows) return true;
     std.posix.access(path, std.posix.X_OK) catch return false;
     return true;
 }
@@ -252,7 +257,7 @@ pub fn validateOptions(options: Options) !void {
 fn expandedArg(child_env: *std.process.EnvMap, comptime name: []const u8, value: []const u8) ![]const u8 {
     // yt-dlp expands environment variables in paths. Expansion is single-pass,
     // so supplying a path as a value keeps literal dollar signs intact.
-    if (std.mem.indexOfScalar(u8, value, '$') == null) return value;
+    if (std.mem.indexOfAny(u8, value, if (builtin.os.tag == .windows) "$%" else "$") == null) return value;
     try child_env.put(name, value);
     return "${" ++ name ++ "}";
 }
@@ -269,6 +274,11 @@ fn childEnvironment(allocator: Allocator, env: *const std.process.EnvMap) !std.p
     errdefer filtered.deinit();
     for (allowed) |key| {
         if (env.get(key)) |value| try filtered.put(key, value);
+    }
+    if (builtin.os.tag == .windows) {
+        for ([_][]const u8{ "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH" }) |key| {
+            if (env.get(key)) |value| try filtered.put(key, value);
+        }
     }
     return filtered;
 }
@@ -314,6 +324,7 @@ pub fn run(
 
     var child = std.process.Child.init(argv, allocator);
     child.env_map = &child_env;
+    if (builtin.os.tag == .windows) child.create_no_window = true;
     const term = if (capture) |destination|
         try runCaptured(&child, stdout, destination)
     else
@@ -328,16 +339,26 @@ pub fn run(
 fn runCaptured(child: *std.process.Child, stdout: *std.Io.Writer, capture: Capture) !std.process.Child.Term {
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Pipe;
+    var process_job: if (builtin.os.tag == .windows) ?windows.ProcessJob else void = if (builtin.os.tag == .windows) null else {};
+    defer if (builtin.os.tag == .windows) {
+        if (process_job) |job| job.close();
+    };
     if (capture.control != null) {
-        child.pgid = 0;
         child.stdin_behavior = .Ignore;
+        if (builtin.os.tag == .windows) {
+            process_job = try windows.ProcessJob.init();
+            child.start_suspended = true;
+        } else child.pgid = 0;
     }
     try child.spawn();
     errdefer {
-        if (capture.control != null) signalGroup(child.id, std.posix.SIG.KILL) catch {};
+        if (builtin.os.tag != .windows and capture.control != null) signalGroup(child.id, std.posix.SIG.KILL) catch {};
         _ = child.kill() catch {};
     }
     try child.waitForSpawn();
+    if (builtin.os.tag == .windows) {
+        if (process_job) |job| try job.attachAndStart(child.*);
+    }
 
     const Streams = enum { stdout, stderr };
     var poller = std.Io.poll(child.allocator, Streams, .{
@@ -365,21 +386,29 @@ fn runCaptured(child: *std.process.Child, stdout: *std.Io.Writer, capture: Captu
                     break :blk null;
                 };
                 if (action) |requested| {
-                    try signalGroup(child.id, std.posix.SIG.INT);
+                    if (builtin.os.tag == .windows) {
+                        try process_job.?.terminate();
+                    } else {
+                        try signalGroup(child.id, std.posix.SIG.INT);
+                        kill_at = elapsed + std.time.ns_per_s;
+                    }
                     control.applied.* = requested;
-                    kill_at = elapsed + std.time.ns_per_s;
                 }
             }
-            if (kill_at) |deadline| {
-                if (elapsed >= deadline) {
-                    try signalGroup(child.id, std.posix.SIG.KILL);
-                    kill_at = null;
+            if (builtin.os.tag != .windows) {
+                if (kill_at) |deadline| {
+                    if (elapsed >= deadline) {
+                        try signalGroup(child.id, std.posix.SIG.KILL);
+                        kill_at = null;
+                    }
                 }
             }
             if (!streams_open) {
                 // A child can close its pipes and continue running. Keep handling
                 // requests until it exits, and keep its ID reserved while stopping the group.
-                if (kill_at == null) {
+                if (builtin.os.tag == .windows) {
+                    if (try windows.ProcessJob.exited(child.*)) return child.wait();
+                } else if (kill_at == null) {
                     const result = std.posix.waitpid(child.id, std.posix.W.NOHANG);
                     if (result.pid != 0) {
                         child.stdout.?.close();

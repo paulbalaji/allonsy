@@ -73,6 +73,33 @@ jobs:
       - name: Test desktop UI
         run: npm test
 
+  windows-desktop:
+    runs-on: windows-2025
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: '0.15.2'
+          use-cache: false
+      - name: Build CLI and desktop app
+        run: |
+          zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
+          ./desktop/build.ps1
+          zig build-exe tests/windows-downloader.zig -target x86_64-windows-gnu -lc -O ReleaseSafe -femit-bin=zig-out/windows-downloader.exe
+      - name: Test Windows queue and shared state
+        run: |
+          python tests/desktop.py zig-out/bin/allonsy.exe zig-out/Allonsy/allonsy-engine.exe
+          python tests/windows.py zig-out/bin/allonsy.exe zig-out/Allonsy/allonsy-engine.exe zig-out/windows-downloader.exe
+      - name: Launch WebView2 desktop app
+        timeout-minutes: 2
+        run: |
+          $env:XDG_STATE_HOME = Join-Path $env:RUNNER_TEMP 'allonsy-desktop-smoke'
+          $app = Start-Process zig-out/Allonsy/Allonsy.exe --smoke-test -PassThru
+          if (!$app.WaitForExit(45000)) { $app.Kill(); throw 'Allonsy WebView2 smoke test timed out' }
+          if ($app.ExitCode -ne 0) { throw 'Allonsy WebView2 smoke test failed' }
+
   shellcheck:
     runs-on: ubuntu-24.04
     steps:
