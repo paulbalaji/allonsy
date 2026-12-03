@@ -66,6 +66,8 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 .row { display: flex; justify-content: space-between; align-items: center; min-height: 60px; gap: 15px; padding: 12px 15px; }
 .queue-row {
   --queue-accent: #aabac3;
+  position: relative;
+  isolation: isolate;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 114px minmax(180px, 29%);
   background: #1a2225;
@@ -86,7 +88,23 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 .row > .actions { flex: 0 0 auto; }
 .actions button { min-height: 30px; padding: 5px 9px; font-size: 12px; }
 .status { color: var(--queue-accent); font: 12px/1.35 var(--mono); white-space: nowrap; }
-progress { width: min(230px, 100%); height: 7px; accent-color: var(--queue-accent); }
+.queue-row > progress {
+  -webkit-appearance: none;
+  appearance: none;
+  position: absolute;
+  inset: 0 0 0 3px;
+  z-index: -1;
+  width: calc(100% - 3px);
+  height: 100%;
+  border: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;
+}
+.queue-row > progress::-webkit-progress-bar { background: transparent; }
+.queue-row > progress::-webkit-progress-value { background: #274855; }
+.queue-row > progress:not([value]) { opacity: 0; }
 .notice { margin: 0 auto 13px; max-width: 1100px; padding: 9px 12px; border: 1px solid var(--line); border-left-color: var(--mint); color: var(--mint); background: #1d2e2a; border-radius: 4px; overflow-wrap: anywhere; }
 .notice.error { color: var(--danger); background: #322422; border-left-color: var(--danger); }
 .format-list { max-height: 270px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; }

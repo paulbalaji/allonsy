@@ -78,7 +78,13 @@ test("queues inspected video with an audio profile, recovers failure, and finds 
   await button("Run queue").click();
   try {
     await expect(queue.getByText("Running · 35%", { exact: true })).toBeVisible();
-    await expect(queue.getByRole("progressbar", { name: "Download progress for job 12" })).toHaveJSProperty("value", 35);
+    const progress = queue.getByRole("progressbar", { name: "Download progress for job 12" });
+    await expect(progress).toHaveJSProperty("value", 35);
+    const row = queue.locator('[data-status="running"]');
+    const rowBounds = await row.boundingBox();
+    const progressBounds = await progress.boundingBox();
+    expect(progressBounds.width).toBeGreaterThan(rowBounds.width * 0.98);
+    expect(progressBounds.height).toBeGreaterThan(rowBounds.height * 0.97);
     await expect(button("Run queue")).toBeDisabled();
   } finally {
     failDownload();

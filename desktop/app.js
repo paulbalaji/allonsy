@@ -154,7 +154,7 @@ function render() {
       bar.max = 100;
       if (progress != null) bar.value = progress;
       bar.setAttribute("aria-label", `Download progress for job ${job.id}`);
-      item.text.append(bar);
+      item.item.prepend(bar);
     }
     if (output.length === 1) item.actions.append(button("Open file", () => command("open", { id: output[0].id }), { key: `open-${job.id}` }));
     if (output.length > 1) item.actions.append(button("View files", () => {
