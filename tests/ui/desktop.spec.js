@@ -140,8 +140,8 @@ test("queues inspected video with an audio profile, recovers failure, and finds 
   await expect(queue.getByText("Queued", { exact: true })).toBeVisible();
   await expect(page.getByLabel("Source", { exact: true })).toHaveValue("");
   expect(calls).toEqual([
-    { op: "inspect", source },
-    { op: "inspect", source },
+    { op: "inspect", source, profile: "Listening" },
+    { op: "inspect", source, profile: "Listening" },
     {
       op: "enqueue", source, profile: "Listening", disable_audio_extraction: true,
       options: expect.objectContaining({ format: "137+bestaudio/137" }),

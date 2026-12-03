@@ -127,11 +127,16 @@ fn isExecutable(path: []const u8) bool {
     return true;
 }
 
-fn normalizeSource(allocator: Allocator, source: []const u8) ![]const u8 {
-    if (source.len != 11) return source;
+pub fn isVideoId(source: []const u8) bool {
+    if (source.len != 11) return false;
     for (source) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return source;
+        if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return false;
     }
+    return true;
+}
+
+fn normalizeSource(allocator: Allocator, source: []const u8) ![]const u8 {
+    if (!isVideoId(source)) return source;
     return std.mem.concat(allocator, u8, &.{ "https://youtu.be/", source });
 }
 
@@ -283,15 +288,7 @@ fn childEnvironment(allocator: Allocator, env: *const std.process.EnvMap) !std.p
     return filtered;
 }
 
-pub fn inspectFormats(allocator: Allocator, env: *const std.process.EnvMap, programs: Programs, source: []const u8) !std.process.Child.RunResult {
-    return inspect(allocator, env, programs, source, .{ .inspection = .details });
-}
-
-pub fn inspectPlaylist(allocator: Allocator, env: *const std.process.EnvMap, programs: Programs, source: []const u8) !std.process.Child.RunResult {
-    return inspect(allocator, env, programs, source, .{ .inspection = .playlist, .playlist = true });
-}
-
-fn inspect(allocator: Allocator, env: *const std.process.EnvMap, programs: Programs, source: []const u8, options: Options) !std.process.Child.RunResult {
+pub fn inspect(allocator: Allocator, env: *const std.process.EnvMap, programs: Programs, source: []const u8, options: Options) !std.process.Child.RunResult {
     var child_env = try childEnvironment(allocator, env);
     defer child_env.deinit();
     const argv = try commandArgs(allocator, programs, "", &.{source}, options, null, &child_env);

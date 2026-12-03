@@ -19,7 +19,7 @@ expect_status() {
 }
 
 bash -n install.sh
-[[ $("$allonsy" --version) == 'Allonsy 3.0.1' ]]
+[[ $("$allonsy" --version) == 'Allonsy 3.1.0' ]]
 "$allonsy" --help >"$fixture/help"
 grep -Fq ' > >      ###' "$fixture/help"
 grep -Fq 'subscription' "$fixture/help"

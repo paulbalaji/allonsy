@@ -80,7 +80,7 @@ pub const App = struct {
         const guard = try self.store.lock();
         defer guard.close();
         var data = try self.store.load(self.allocator);
-        var options = try self.jobOptions(data, request.profile, request.options);
+        var options = try self.jobOptions(data, request.profile, request.sources, request.options);
         if (request.disable_audio_extraction) options.audio_format = null;
         const id = try self.addJob(&data, request.sources, options);
         try self.store.save(data);
@@ -92,27 +92,54 @@ pub const App = struct {
         const guard = try self.store.lock();
         defer guard.close();
         var data = try self.store.load(self.allocator);
-        var options = try self.jobOptions(data, request.profile, request.options);
-        if (request.disable_audio_extraction) options.audio_format = null;
         const ids = try self.allocator.alloc(u64, request.sources.len);
         for (ids, 0..) |*id, index| {
-            id.* = try self.addJob(&data, request.sources[index..][0..1], options);
+            const source = request.sources[index..][0..1];
+            var options = try self.jobOptions(data, request.profile, source, request.options);
+            if (request.disable_audio_extraction) options.audio_format = null;
+            id.* = try self.addJob(&data, source, options);
         }
         try self.store.save(data);
         return ids;
     }
 
-    fn jobOptions(self: App, data: state.State, name: ?[]const u8, options: download.Options) !download.Options {
+    fn jobOptions(self: App, data: state.State, name: ?[]const u8, sources: []const []const u8, options: download.Options) !download.Options {
+        var merged = try self.applyProfile(data, name, sources, options);
+        merged.output_dir = try paths.destination(self.allocator, self.home, merged.output_dir);
+        if (merged.cookies_file) |file| merged.cookies_file = try paths.absolute(self.allocator, self.home, file);
+        try download.validateOptions(merged);
+        return merged;
+    }
+
+    fn applyProfile(self: App, data: state.State, name: ?[]const u8, sources: []const []const u8, options: download.Options) !download.Options {
         var merged = options;
         if (name) |profile_name| {
             const index = indexOfName(state.Profile, data.profiles.items, profile_name) orelse
                 return self.report("Profile '{s}' does not exist", .{profile_name});
             merged = mergeOptions(data.profiles.items[index].options, options);
+        } else {
+            for (data.profiles.items) |preset| {
+                const host = preset.match_host orelse continue;
+                for (sources) |source| {
+                    if (!sourceMatchesHost(source, host)) break;
+                } else {
+                    merged = mergeOptions(preset.options, options);
+                    break;
+                }
+            }
         }
-        merged.output_dir = try paths.destination(self.allocator, self.home, merged.output_dir);
-        if (merged.cookies_file) |file| merged.cookies_file = try paths.absolute(self.allocator, self.home, file);
-        try download.validateOptions(merged);
         return merged;
+    }
+
+    pub fn inspectionOptions(self: App, source: []const u8, name: ?[]const u8, options: download.Options) !download.Options {
+        const guard = try self.store.lock();
+        defer guard.close();
+        const data = try self.store.load(self.allocator);
+        const merged = try self.applyProfile(data, name, &.{source}, options);
+        return .{
+            .cookies_file = if (merged.cookies_file) |file| try paths.absolute(self.allocator, self.home, file) else null,
+            .cookies_browser = merged.cookies_browser,
+        };
     }
 
     fn addJob(self: App, data: *state.State, sources: []const []const u8, options: download.Options) !u64 {
@@ -421,7 +448,15 @@ pub const App = struct {
                 if (options.output_dir) |dir| options.output_dir = try paths.absolute(self.allocator, self.home, dir);
                 if (options.cookies_file) |file| options.cookies_file = try paths.absolute(self.allocator, self.home, file);
                 try download.validateOptions(options);
-                const item: state.Profile = .{ .name = request.name, .options = options };
+                if (request.match_host) |host| {
+                    if (!validMatchHost(host)) return self.report("Use a hostname such as example.com, without a URL or path", .{});
+                    for (data.profiles.items) |profile_item| {
+                        if (eq(u8, request.name, profile_item.name)) continue;
+                        const existing = profile_item.match_host orelse continue;
+                        if (std.ascii.eqlIgnoreCase(host, existing)) return self.report("Hostname already matches profile '{s}'", .{profile_item.name});
+                    }
+                }
+                const item: state.Profile = .{ .name = request.name, .options = options, .match_host = request.match_host };
                 if (indexOfName(state.Profile, data.profiles.items, item.name)) |index| {
                     data.profiles.items[index] = item;
                 } else try data.profiles.append(self.allocator, item);
@@ -541,9 +576,9 @@ pub const App = struct {
     }
 
     fn addSubscriptionJob(self: App, data: *state.State, entry: state.Subscription, archive: []const u8) !u64 {
-        var options = try self.jobOptions(data.*, entry.profile, .{ .playlist = true });
-        options.archive = archive;
         const sources = try self.allocator.dupe([]const u8, &.{entry.source});
+        var options = try self.jobOptions(data.*, entry.profile, sources, .{ .playlist = true });
+        options.archive = archive;
         return self.addJob(data, sources, options);
     }
 
@@ -657,6 +692,26 @@ fn matchesMedia(item: state.Media, term: []const u8) bool {
         if (std.ascii.indexOfIgnoreCase(tag, term) != null) return true;
     }
     return false;
+}
+
+fn validMatchHost(host: []const u8) bool {
+    if (host.len == 0 or host.len > 253) return false;
+    var labels = std.mem.splitScalar(u8, host, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0 or label.len > 63 or label[0] == '-' or label[label.len - 1] == '-') return false;
+        for (label) |character| {
+            if (!std.ascii.isAlphanumeric(character) and character != '-') return false;
+        }
+    }
+    return true;
+}
+
+fn sourceMatchesHost(source: []const u8, host: []const u8) bool {
+    if (download.isVideoId(source)) return std.ascii.eqlIgnoreCase(host, "youtu.be");
+    const uri = std.Uri.parse(source) catch return false;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return false;
+    var buffer: [253]u8 = undefined;
+    return std.ascii.eqlIgnoreCase(host, uri.getHost(&buffer) catch return false);
 }
 
 fn containsTag(tags: []const []const u8, term: []const u8) bool {

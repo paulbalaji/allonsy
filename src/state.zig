@@ -22,6 +22,7 @@ pub const Job = struct {
 pub const Profile = struct {
     name: []const u8,
     options: download.Options,
+    match_host: ?[]const u8 = null,
 };
 
 pub const Subscription = struct {

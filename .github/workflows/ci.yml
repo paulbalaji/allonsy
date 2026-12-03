@@ -87,7 +87,7 @@ jobs:
         run: |
           zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
           ./desktop/build.ps1
-          zig build-exe tests/windows-downloader.zig -target x86_64-windows-gnu -lc -O ReleaseSafe -femit-bin=zig-out/windows-downloader.exe
+          zig build-exe tests/windows-downloader.zig -target x86_64-windows-gnu -lc -O ReleaseSafe '-femit-bin=zig-out/windows-downloader.exe'
       - name: Test Windows queue and shared state
         run: |
           python tests/desktop.py zig-out/bin/allonsy.exe zig-out/Allonsy/allonsy-engine.exe

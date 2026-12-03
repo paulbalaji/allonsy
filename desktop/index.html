@@ -41,7 +41,7 @@
           <ul id="pending-links"></ul>
         </section>
         <div class="settings-row">
-          <label>Profile<select name="profile" data-profiles><option value="">Default</option></select></label>
+          <label>Profile<select name="profile" data-profiles><option value="">Automatic</option></select></label>
           <button data-choose-directory type="button">Choose destination</button>
           <button data-reset-directory type="button" hidden>Reset destination</button>
           <span class="path" data-destination aria-live="polite">Profile or default destination</span>
@@ -105,6 +105,7 @@
         <div class="section-heading"><h2 id="profile-editor-title">New profile</h2><button id="cancel-profile" type="button">Cancel</button></div>
         <div class="settings-row">
           <label>Profile name<input name="name" required autocomplete="off"></label>
+          <label>Apply automatically to hostname<input name="match_host" placeholder="example.com" autocapitalize="off" spellcheck="false"></label>
           <button data-choose-directory type="button">Choose destination</button>
           <button data-reset-directory type="button" hidden>Reset destination</button>
           <span class="path" data-destination aria-live="polite">Default destination</span>

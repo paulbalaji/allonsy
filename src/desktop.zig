@@ -41,6 +41,7 @@ const Request = struct {
     sources: []const []const u8 = &.{},
     name: ?[]const u8 = null,
     profile: ?[]const u8 = null,
+    match_host: ?[]const u8 = null,
     every_hours: u32 = 24,
     options: download.Options = .{},
     disable_audio_extraction: bool = false,
@@ -108,8 +109,19 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
 
     switch (request.op) {
         .snapshot => try snapshot(app, output),
-        .inspect => try inspect(app, try required(request.source, error.MissingSource), output),
-        .inspect_playlist => try inspectPlaylist(app, try required(request.source, error.MissingSource), output),
+        .inspect, .inspect_playlist => {
+            const source = try required(request.source, error.MissingSource);
+            var options = try app.inspectionOptions(source, request.profile, request.options);
+            options.inspection = if (request.op == .inspect_playlist) .playlist else .details;
+            const programs = try download.findPrograms(app.allocator, app.env, app.home, app.stderr);
+            const result = try download.inspect(app.allocator, app.env, programs, source, options);
+            try checkInspection(app, result);
+            if (request.op == .inspect_playlist) {
+                try writePlaylist(app.allocator, result.stdout, output);
+            } else {
+                try writeFormats(app.allocator, result.stdout, output);
+            }
+        },
         .enqueue => {
             const id = try app.enqueue(.{
                 .sources = &.{try required(request.source, error.MissingSource)},
@@ -174,6 +186,7 @@ fn act(app: App, request: Request) !void {
         .profile_save => try checkStatus(try app.profile(.{ .set = .{
             .name = request.name orelse return error.MissingName,
             .options = request.options,
+            .match_host = request.match_host,
         } })),
         .profile_remove => try checkStatus(try app.profile(.{ .remove = request.name orelse return error.MissingName })),
         .subscription_add => {
@@ -240,30 +253,25 @@ fn snapshot(app: App, output: *std.Io.Writer) !void {
     });
 }
 
-fn inspect(app: App, source: []const u8, output: *std.Io.Writer) !void {
-    const programs = try download.findPrograms(app.allocator, app.env, app.home, app.stderr);
-    const result = try download.inspectFormats(app.allocator, app.env, programs, source);
-    try checkInspection(app, result);
-    const media = try std.json.parseFromSliceLeaky(MediaInfo, app.allocator, result.stdout, .{ .ignore_unknown_fields = true });
+fn writeFormats(allocator: std.mem.Allocator, json: []const u8, output: *std.Io.Writer) !void {
+    const media = try std.json.parseFromSliceLeaky(MediaInfo, allocator, json, .{ .ignore_unknown_fields = true });
     const playable = playableMedia(media) orelse return error.NoFormats;
     try respond(output, .{ .title = playable.title, .formats = playable.formats });
 }
 
-fn inspectPlaylist(app: App, source: []const u8, output: *std.Io.Writer) !void {
-    const programs = try download.findPrograms(app.allocator, app.env, app.home, app.stderr);
-    const result = try download.inspectPlaylist(app.allocator, app.env, programs, source);
-    try checkInspection(app, result);
+fn writePlaylist(allocator: std.mem.Allocator, json_lines: []const u8, output: *std.Io.Writer) !void {
     const Entry = struct { playlist_index: ?u32 = null, title: ?[]const u8 = null };
     const View = struct { index: u32, title: ?[]const u8 };
     var entries: std.ArrayList(View) = .empty;
-    var lines = std.mem.tokenizeAny(u8, result.stdout, "\r\n");
+    var lines = std.mem.tokenizeAny(u8, json_lines, "\r\n");
     while (lines.next()) |line| {
-        const entry = std.json.parseFromSliceLeaky(Entry, app.allocator, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const entry = std.json.parseFromSliceLeaky(Entry, allocator, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,
         };
         const index = entry.playlist_index orelse continue;
-        try entries.append(app.allocator, .{ .index = index, .title = entry.title });
+        if (index == 0) continue;
+        try entries.append(allocator, .{ .index = index, .title = entry.title });
     }
     if (entries.items.len == 0) return error.EmptyPlaylist;
     try respond(output, entries.items);

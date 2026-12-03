@@ -191,7 +191,7 @@ function render() {
   rows("#jobs", jobs, "Your queue is empty. Add a source above or use allonsy queue add in the terminal.");
 
   const profiles = snapshot.profiles.map(profile => {
-    const detail = [profile.options.audio_format || profile.options.container, profile.options.format, profile.options.output_dir && compactPath(profile.options.output_dir)].filter(Boolean).join(" · ");
+    const detail = [profile.match_host, profile.options.audio_format || profile.options.container, profile.options.format, profile.options.output_dir && compactPath(profile.options.output_dir)].filter(Boolean).join(" · ");
     const item = row(profile.name, detail || "Default download settings");
     item.actions.append(button("Edit profile", () => editProfile(profile), { key: `edit-${profile.name}` }),
       button("Remove", () => command("profile_remove", { name: profile.name }, "Profile removed."), { key: `remove-profile-${profile.name}` }));
@@ -216,7 +216,7 @@ function fillProfiles() {
     const selected = select.value;
     const names = snapshot.profiles.map(({ name }) => name);
     if (JSON.stringify([...select.options].slice(1).map(option => option.value)) === JSON.stringify(names)) continue;
-    select.replaceChildren(new Option("Default", ""), ...names.map(name => new Option(name, name)));
+    select.replaceChildren(new Option("Automatic", ""), ...names.map(name => new Option(name, name)));
     if (names.includes(selected)) select.value = selected;
   }
 }
@@ -304,6 +304,7 @@ function editProfile(profile) {
   if (profile) profileEditor.dataset.profileName = profile.name;
   else delete profileEditor.dataset.profileName;
   name.value = profile?.name ?? "";
+  profileEditor.elements.namedItem("match_host").value = profile?.match_host ?? "";
   name.readOnly = Boolean(profile);
   $("#profile-editor-title").textContent = profile ? `Edit ${profile.name}` : "New profile";
   showDestination(profileEditor, options.output_dir ?? "");
@@ -504,6 +505,7 @@ document.addEventListener("drop", event => {
   stageLinks(linksIn(text));
 });
 window.addEventListener("focus", updateClipboardHint);
+document.addEventListener("copy", () => setTimeout(updateClipboardHint, 0));
 updateClipboardHint();
 
 for (const control of $$("[data-page]")) control.addEventListener("click", () => goTo(control.dataset.page));
@@ -558,16 +560,32 @@ sourceField.addEventListener("input", () => {
   if (pendingLinks.length) showPendingLinks([]);
   resetSourceSelection();
 });
+const signInOptions = $$("[data-option=cookies_file], [data-option=cookies_browser]", composer);
+function inspectionInputs() {
+  const result = { source: sourceField.value.trim() };
+  const profile = composer.elements.namedItem("profile").value;
+  if (profile) result.profile = profile;
+  const cookies = {};
+  for (const field of signInOptions) {
+    if (field.value.trim()) cookies[field.dataset.option] = field.value.trim();
+  }
+  if (Object.keys(cookies).length) result.options = cookies;
+  return result;
+}
+
+composer.elements.namedItem("profile").addEventListener("change", () => resetSourceSelection(true));
+for (const field of signInOptions) field.addEventListener("input", () => resetSourceSelection(true));
 $("[data-option=format]", composer).addEventListener("input", () => { $("#selected-format").hidden = true; });
 $("#inspect").addEventListener("click", async () => {
-  const source = $("#source").value.trim();
+  const inputs = inspectionInputs();
+  const { source } = inputs;
   if (!source) return $("#source").reportValidity();
   $("#inspect").disabled = true;
   $("#inspect").textContent = "Inspecting…";
   notify();
   try {
-    const media = await request("inspect", { source });
-    if (sourceField.value.trim() !== source || pendingLinks.length > 1) return;
+    const media = await request("inspect", inputs);
+    if (JSON.stringify(inspectionInputs()) !== JSON.stringify(inputs) || pendingLinks.length > 1) return;
     inspectedSource = source;
     const title = $("#inspection-title");
     title.textContent = media.title || "Available formats";
@@ -605,13 +623,14 @@ function closePlaylist() {
 }
 
 $("#inspect-playlist").addEventListener("click", async event => {
-  const source = sourceField.value.trim();
+  const inputs = inspectionInputs();
+  const { source } = inputs;
   if (!source) return sourceField.reportValidity();
   const opener = event.currentTarget;
   opener.disabled = true;
   try {
-    const entries = await request("inspect_playlist", { source });
-    if (sourceField.value.trim() !== source || pendingLinks.length > 1) return;
+    const entries = await request("inspect_playlist", inputs);
+    if (JSON.stringify(inspectionInputs()) !== JSON.stringify(inputs) || pendingLinks.length > 1) return;
     playlistPreviewSource = source;
     $("#playlist-entries").replaceChildren(...entries.map(entry => {
       const label = element("label", "row");
@@ -680,9 +699,12 @@ profileEditor.addEventListener("submit", async event => {
   event.preventDefault();
   const submit = $("[type=submit]", profileEditor);
   const name = profileEditor.dataset.profileName ?? profileEditor.elements.namedItem("name").value.trim();
+  const matchHost = profileEditor.elements.namedItem("match_host").value.trim();
+  const payload = { name, options: getOptions(profileEditor) };
+  if (matchHost) payload.match_host = matchHost;
   if (!name && profileEditor.dataset.profileName === undefined) return notify("Enter a name.", true);
   submit.disabled = true;
-  if (await command("profile_save", { name, options: getOptions(profileEditor) }, "Profile saved.")) closeProfileEditor();
+  if (await command("profile_save", payload, "Profile saved.")) closeProfileEditor();
   submit.disabled = false;
 });
 

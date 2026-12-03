@@ -60,6 +60,12 @@ def main():
         assert [job["id"] for job in jobs] == batch["data"]["ids"]
         assert [job["sources"] for job in jobs] == [["https://example.com/first"], ["https://example.com/second"]]
         assert all(job["options"]["audio_format"] == "opus" and job["status"] == "queued" for job in jobs)
+        run_cli("profile", "set", "Host profile", "--match-host", "MEDIA.example.com", "--container", "webm")
+        mapped = request("enqueue_batch", sources=["https://media.example.com/video", "https://other.example.com/video"])
+        assert mapped["ok"]
+        current = [view["job"] for view in request("snapshot")["data"]["jobs"]][-2:]
+        assert [job["options"]["container"] for job in current] == ["webm", None]
+        assert request("profile_remove", name="Host profile")["ok"]
 
         name = " AAC settings "
         run_cli("profile", "set", name, "--audio", "aac")
@@ -94,12 +100,12 @@ def main():
         assert request("library_import", source=str(path))["ok"]
         files = request("snapshot")["data"]["media"]
         assert len(files) == 1
-        assert Path(files[0]["path"]) == path and files[0]["job_id"] is None
+        assert Path(files[0]["path"]).resolve() == path.resolve() and files[0]["job_id"] is None
         assert request("library_tags", id=files[0]["id"], tags=" Coast, field notes, coast ")["ok"]
         run_cli("library", "favorite", str(files[0]["id"]), "on")
         updated = request("snapshot")["data"]["media"][0]
         assert updated["favorite"] and updated["tags"] == ["Coast", "field notes"]
-        assert str(path) in run_cli("library", "list", "field notes")
+        assert files[0]["path"] in run_cli("library", "list", "field notes")
         print("Desktop engine and CLI share queue, profiles, subscriptions, and library")
 
 

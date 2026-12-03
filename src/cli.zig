@@ -60,7 +60,7 @@ pub const help = wordmark ++ "\n" ++ usage ++
     \\
 ++ download_options_help;
 
-pub const version = "Allonsy 3.0.1\n";
+pub const version = "Allonsy 3.1.0\n";
 
 pub const DownloadRequest = struct {
     sources: []const []const u8,
@@ -94,7 +94,7 @@ pub const LibraryAction = union(enum) {
 
 pub const ProfileAction = union(enum) {
     list,
-    set: struct { name: []const u8, options: download.Options },
+    set: struct { name: []const u8, options: download.Options, match_host: ?[]const u8 = null },
     show: []const u8,
     remove: []const u8,
 };
@@ -179,7 +179,7 @@ const FlagScope = enum {
     fn accepts(scope: FlagScope, flag: Flag) bool {
         return switch (scope) {
             .none => false,
-            .download => flag != .every,
+            .download => flag != .every and flag != .match_host,
             .profile => flag != .profile and flag != .every,
             .subscription => flag == .profile or flag == .every,
         };
@@ -229,7 +229,7 @@ const library_commands = [_]Command{
 };
 const profile_commands = [_]Command{
     .{ .usage = "list", .operation = .profile_list, .arity = .none },
-    .{ .usage = "set NAME [OPTIONS]", .operation = .profile_set, .arity = .one, .flags = .profile },
+    .{ .usage = "set NAME [--match-host HOST] [OPTIONS]", .operation = .profile_set, .arity = .one, .flags = .profile },
     .{ .usage = "show NAME", .operation = .profile_show, .arity = .one },
     .{ .usage = "remove NAME", .operation = .profile_remove, .arity = .one },
 };
@@ -287,6 +287,7 @@ const Flag = enum {
     cookies_file,
     cookies_browser,
     rate_limit,
+    match_host,
     every,
 
     fn requiresValue(flag: Flag) bool {
@@ -314,6 +315,7 @@ const flags = std.StaticStringMap(Flag).initComptime(.{
     .{ "--filename", .filename },
     .{ "--cookies-file", .cookies_file },
     .{ "--cookies-from-browser", .cookies_browser },
+    .{ "--match-host", .match_host },
     .{ "--rate-limit", .rate_limit },
     .{ "--every", .every },
 });
@@ -358,6 +360,7 @@ fn parseCommand(
     var options: download.Options = .{};
     var sections: std.ArrayList([]const u8) = .empty;
     var profile: ?[]const u8 = null;
+    var match_host: ?[]const u8 = null;
     var every_hours: u32 = 24;
     var parse_options = true;
 
@@ -415,6 +418,7 @@ fn parseCommand(
             .filename => options.filename = value,
             .cookies_file => options.cookies_file = value,
             .cookies_browser => options.cookies_browser = value,
+            .match_host => match_host = value,
             .rate_limit => options.rate_limit = value,
             .every => {
                 const hours = parsePositiveInt(value) catch return .{ .invalid = "--every requires a positive number of hours" };
@@ -434,7 +438,7 @@ fn parseCommand(
     for (operands.items) |operand| {
         if (operand.len == 0) return .{ .invalid = "pass a nonempty value for each argument" };
     }
-    return makeAction(allocator, command.operation, &operands, options, profile, every_hours) catch |err| switch (err) {
+    return makeAction(allocator, command.operation, &operands, options, profile, match_host, every_hours) catch |err| switch (err) {
         error.InvalidNumber => .{ .invalid = "ID must be a positive integer" },
         error.OutOfMemory => return err,
     };
@@ -446,6 +450,7 @@ fn makeAction(
     operands: *std.ArrayList([]const u8),
     options: download.Options,
     profile: ?[]const u8,
+    match_host: ?[]const u8,
     every_hours: u32,
 ) !Action {
     const args = operands.items;
@@ -475,7 +480,7 @@ fn makeAction(
         .library_forget => .{ .library = .{ .forget = try parsePositiveInt(args[0]) } },
         .library_convert => .{ .library = .{ .convert = .{ .id = try parsePositiveInt(args[0]), .output = args[1] } } },
         .profile_list => .{ .profile = .list },
-        .profile_set => .{ .profile = .{ .set = .{ .name = args[0], .options = options } } },
+        .profile_set => .{ .profile = .{ .set = .{ .name = args[0], .options = options, .match_host = match_host } } },
         .profile_show => .{ .profile = .{ .show = args[0] } },
         .profile_remove => .{ .profile = .{ .remove = args[0] } },
         .subscription_list => .{ .subscription = .list },
