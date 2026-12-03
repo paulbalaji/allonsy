@@ -64,7 +64,19 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 .empty { padding: 26px 17px; color: var(--muted); }
 .rows { background: var(--sidebar); }
 .row { display: flex; justify-content: space-between; align-items: center; min-height: 60px; gap: 15px; padding: 12px 15px; }
-.queue-row { display: grid; grid-template-columns: minmax(0, 1fr) 114px minmax(180px, 29%); }
+.queue-row {
+  --queue-accent: #aabac3;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 114px minmax(180px, 29%);
+  background: #1a2225;
+  box-shadow: inset 3px 0 var(--queue-accent);
+}
+.queue-row[data-status="running"] { --queue-accent: #96d8f6; background: #182831; }
+.queue-row[data-status="complete"] { --queue-accent: var(--mint); background: #18271f; }
+.queue-row[data-status="failed"] { --queue-accent: var(--danger); background: #2c2021; }
+.queue-row:first-child { border-radius: 5px 5px 0 0; }
+.queue-row:last-child { border-radius: 0 0 5px 5px; }
+.queue-row:only-child { border-radius: 5px; }
 .row + .row { border-top: 1px solid var(--line); }
 .item-text { display: grid; flex: 1; gap: 5px; min-width: 0; }
 .item-title, .item-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -73,10 +85,8 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 .actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
 .row > .actions { flex: 0 0 auto; }
 .actions button { min-height: 30px; padding: 5px 9px; font-size: 12px; }
-.status { color: var(--muted); font: 12px/1.35 var(--mono); padding: 2px 7px 2px 8px; border-left: 2px solid var(--line-strong); white-space: nowrap; }
-.status.running, .status.complete { color: var(--mint); border-color: var(--mint); }
-.status.failed { color: var(--danger); border-color: var(--danger); }
-progress { width: min(230px, 100%); height: 7px; accent-color: var(--mint); }
+.status { color: var(--queue-accent); font: 12px/1.35 var(--mono); white-space: nowrap; }
+progress { width: min(230px, 100%); height: 7px; accent-color: var(--queue-accent); }
 .notice { margin: 0 auto 13px; max-width: 1100px; padding: 9px 12px; border: 1px solid var(--line); border-left-color: var(--mint); color: var(--mint); background: #1d2e2a; border-radius: 4px; overflow-wrap: anywhere; }
 .notice.error { color: var(--danger); background: #322422; border-left-color: var(--danger); }
 .format-list { max-height: 270px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; }

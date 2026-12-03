@@ -146,6 +146,7 @@ function render() {
     const statuses = { queued: "Queued", running: "Running", complete: "Complete", failed: "Failed" };
     const interrupted = job.status === "running" && !snapshot.worker_active;
     const jobStatus = interrupted ? "failed" : job.status;
+    item.item.dataset.status = jobStatus;
     const status = interrupted ? "Interrupted" : progress == null ? statuses[jobStatus] : `Running · ${Math.round(progress)}%`;
     item.actions.before(element("span", `status ${jobStatus}`, status));
     if (jobStatus === "running") {
