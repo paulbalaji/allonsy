@@ -1,14 +1,16 @@
 """Exercise the desktop engine's local playback server with generated media."""
 
+import errno
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from urllib.parse import urlsplit
 import wave
@@ -67,20 +69,19 @@ def exercise_player(engine, directory, host):
 
     def close_player(endpoint):
         expect_status(endpoint + "close", 204, method="POST")
-        deadline = time.monotonic() + 4
+        address = urlsplit(endpoint)
+        deadline = time.monotonic() + 6
+        last_failure = None
         while time.monotonic() < deadline:
             try:
-                with urlopen(endpoint + "status", timeout=1):
+                with socket.create_connection((address.hostname, address.port), timeout=3):
                     pass
-            except URLError as error:
-                if isinstance(error.reason, ConnectionRefusedError):
+            except OSError as error:
+                if error.errno == errno.ECONNREFUSED or getattr(error, "winerror", None) == 10061:
                     return
-            except ConnectionRefusedError:
-                return
-            except OSError:
-                pass
+                last_failure = error
             time.sleep(0.1)
-        raise AssertionError("Playback worker did not shut down")
+        raise AssertionError("Playback listener did not close") from last_failure
 
     assert not bridge("player_open", id=999)["ok"]
     audio = directory / "fixture.wav"
