@@ -1,8 +1,8 @@
 # Allonsy
 
 Download the best available video and audio and save the original streams as
-MKV. The macOS app and Zig CLI share one queue, library, and set of download
-profiles. Allonsy uses FFmpeg and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+MKV. The desktop app and Zig CLI share one queue, library, and set of download
+profiles on macOS, Linux, and Windows. Allonsy uses FFmpeg and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 See the [Allonsy website](https://allonsy.download/) for the desktop and CLI walkthrough.
 
 [![Allonsy Downloads view with a queued job, a retryable failure, and completed files](docs/downloads.png)](#quick-start)
@@ -36,6 +36,20 @@ or another MKV player to open the files.
 
 ### Open the desktop app
 
+Download the archive for your platform from [GitHub Releases](https://github.com/paulbalaji/allonsy/releases/latest).
+Install yt-dlp, FFmpeg, ffprobe, and Deno first. Run `./allonsy doctor` or
+`.\allonsy.exe doctor` from the archive's CLI directory to check tool discovery.
+
+| Platform | Open the app | Requirements |
+| --- | --- | --- |
+| macOS Apple Silicon or Intel | `Allonsy.app` | Use the macOS installer above to set up download tools |
+| Linux x86-64 | `Allonsy/Allonsy` | WebKitGTK 4.1 (2.40 or later) and download tools on `PATH` |
+| Windows x64 | `Allonsy/Allonsy.exe` | Microsoft Edge WebView2 Runtime and download tools on `PATH` |
+
+Use the CLI and desktop app from the same release. Existing 3.0 state opens directly in 3.1.
+
+### Build the macOS desktop app
+
 Run the installer above for the download tools. Extract Zig 0.15.2 and put
 the directory containing `zig` on `PATH`. Install the Xcode Command Line Tools
 with `xcode-select --install` if needed. [Zig for Apple Silicon](https://ziglang.org/download/0.15.2/zig-aarch64-macos-0.15.2.tar.xz) · [Zig for Intel](https://ziglang.org/download/0.15.2/zig-x86_64-macos-0.15.2.tar.xz)
@@ -47,23 +61,27 @@ bash desktop/build.sh
 open zig-out/Allonsy.app
 ```
 
-In **Downloads**, paste a URL or video ID. Choose **Inspect formats** to pick a
-specific format, or use the default. Click **Add to queue**, then **Run queue**.
-Open finished files from the queue or find them in **Library**.
-
 ## Desktop workflow
 
 ![Allonsy Library view with searchable video and audio files and Finder actions](docs/library.png)
 
-The screenshots use sample data. Jobs added from the terminal appear in the
-desktop queue. Use **Profiles** to save a destination, audio format, playlist
-selection, or subtitle preferences. Use **Subscriptions** to check a source on
-demand, or schedule `allonsy subscription run` to check sources automatically.
+The screenshots use sample data.
 
-The desktop app uses AppKit and WebKit for its interface. Its Zig bridge calls
-the same download, workflow, and state modules as the CLI. Both interfaces read
-the same state directory. For a custom `XDG_STATE_HOME`, launch
-`zig-out/Allonsy.app/Contents/MacOS/Allonsy` from the shell where you set it.
+1. In **Downloads**, use your usual paste shortcut, select **Paste links**, or
+   drop links onto the page. Review a batch before adding one queue job per link.
+2. Use **Inspect formats** to pick a format or set clip ranges. Use **Choose
+   playlist items** to select individual entries.
+3. Add jobs and select **Run queue**. Pause, resume, or cancel a running job.
+   Requeue failed jobs together and open individual logs.
+4. In **Library**, open, import, or convert a file. Add tags and favorites to find it later.
+
+**Profiles** save format, destination, and sign-in settings. Add a hostname
+to apply a profile automatically to links from that host. **Subscriptions**
+checks saved sources on demand or periodically while the app is open.
+
+The macOS, GTK, and Windows hosts use the same HTML interface and Zig
+engine. Jobs added from the terminal appear in the desktop queue. Set
+`XDG_STATE_HOME` in both launch environments to share a custom state directory.
 
 ## CLI examples
 
@@ -73,8 +91,10 @@ the same state directory. For a custom `XDG_STATE_HOME`, launch
 | Inspect available formats | `allonsy formats VIDEO_ID` |
 | Download selected playlist entries | `allonsy download --playlist-items 1,3 'PLAYLIST_URL'` |
 | Download a clip | `allonsy download --section 00:20-00:40 VIDEO_ID` |
+| Download two clips | `allonsy download --section 00:20-00:40 --section 02:00-02:20 VIDEO_ID` |
 | Queue a job for later | `allonsy queue add VIDEO_ID` |
 | Run queued jobs | `allonsy queue run` |
+| Pause and resume a job | `allonsy queue pause ID`, then `allonsy queue resume ID` and `allonsy queue run ID` |
 | Find a downloaded file | `allonsy library list 'SEARCH TERM'` |
 | See commands and download options | `allonsy --help` |
 
@@ -147,18 +167,24 @@ allonsy library list
 
 `queue add` stages a job for later. `queue run` processes queued jobs serially
 in the foreground, or accepts a job ID to run a single job. Use `queue log ID`
-to inspect a failed job. After a failure or Ctrl-C, use `queue retry ID` and
-`queue run ID` to resume available partial downloads. You can use `queue add`
+to inspect a failed job. Use `queue retry ID` or `queue retry-failed` to
+requeue failures. Use `queue pause ID` during a run, then `queue resume ID`
+and `queue run ID` to continue available partial downloads. Use
+`queue cancel ID` to stop or cancel a queued job. You can use `queue add`
 while another worker is running. `queue remove ID` removes the job and its log.
 
 `library list` accepts an optional search term. Use its item IDs with `library
 open ID`, `library reveal ID`, or `library convert ID OUTPUT`. `library forget
-ID` removes an entry and keeps its media file.
+ID` removes an entry and keeps its media file. Use `library import FILE` to add
+an existing file, `library tags ID 'tag one,tag two'` to replace its tags, and
+`library favorite ID on` to mark it as a favorite. `library export` writes the
+file index and its tags and favorites as JSON.
 
 ### Profiles and subscriptions
 
 ```shell
 allonsy profile set audio --audio opus -o "$HOME/Music/Downloads"
+allonsy profile set talks --container mp4 --match-host conference.example
 allonsy download --profile audio hHAziowW_Vg
 allonsy subscription add channel 'https://www.youtube.com/@CHANNEL/videos' --every 24 --profile audio
 allonsy subscription run
@@ -175,7 +201,8 @@ add this line with `crontab -e`.
 ```
 
 Allonsy stores the queue, library index, profiles, subscription archives, and
-job logs in `$XDG_STATE_HOME/allonsy` or `~/.local/state/allonsy`. Set the same
+job logs in `$XDG_STATE_HOME/allonsy`, `~/.local/state/allonsy` on macOS/Linux,
+or `%LOCALAPPDATA%\Allonsy` on Windows. Set the same
 `XDG_STATE_HOME` in the scheduler if you use a custom state directory.
 
 ## Update
@@ -233,6 +260,10 @@ state-sharing test against the CLI and app engine.
 bash desktop/build.sh
 python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy.app/Contents/MacOS/allonsy-engine
 ```
+
+On Ubuntu, install `libwebkit2gtk-4.1-dev` and run `bash desktop/build.sh`.
+On Windows x64, install the .NET 10 SDK and Zig, then run
+`pwsh -File desktop/build.ps1`. Both builds write a desktop bundle in `zig-out/Allonsy`.
 
 The headless WebKit suite exercises the desktop UI with a simulated native
 bridge and checks the packaged landing page. Run it on macOS or supported Linux

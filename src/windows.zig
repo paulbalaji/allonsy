@@ -9,14 +9,26 @@ const api = @cImport({
 pub const ProcessJob = struct {
     handle: win.HANDLE,
 
-    pub fn init() !ProcessJob {
-        const handle = api.CreateJobObjectW(null, null) orelse return error.CreateProcessJobFailed;
+    pub fn init(allocator: std.mem.Allocator, key: []const u8) !ProcessJob {
+        const storage = try std.ascii.allocLowerString(allocator, key);
+        defer allocator.free(storage);
+        var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+        std.crypto.hash.Blake3.hash(storage, &digest, .{});
+        const name = try std.fmt.allocPrint(allocator, "Local\\Allonsy-{s}", .{std.fmt.bytesToHex(digest, .lower)});
+        defer allocator.free(name);
+        const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, name);
+        defer allocator.free(wide);
+        const handle = api.CreateJobObjectW(null, wide) orelse return error.CreateProcessJobFailed;
         errdefer win.CloseHandle(handle);
+        const job: ProcessJob = .{ .handle = handle };
         var limits = std.mem.zeroes(api.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
         limits.BasicLimitInformation.LimitFlags = api.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if (api.SetInformationJobObject(handle, api.JobObjectExtendedLimitInformation, &limits, @sizeOf(@TypeOf(limits))) == 0)
             return error.ConfigureProcessJobFailed;
-        return .{ .handle = handle };
+        // Another worker may have just died. The file lock is held here, so any
+        // processes still in the named job belong to that previous worker.
+        if (try job.processCount() != 0) try job.terminate();
+        return job;
     }
 
     pub fn close(self: ProcessJob) void {
@@ -29,15 +41,20 @@ pub const ProcessJob = struct {
     }
 
     pub fn terminate(self: ProcessJob) !void {
+        if (try self.processCount() == 0) return;
         if (api.TerminateJobObject(self.handle, 1) == 0) return error.TerminateProcessJobFailed;
-        var accounting: api.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = undefined;
         for (0..500) |_| {
-            if (api.QueryInformationJobObject(self.handle, api.JobObjectBasicAccountingInformation, &accounting, @sizeOf(@TypeOf(accounting)), null) == 0)
-                return error.QueryProcessJobFailed;
-            if (accounting.ActiveProcesses == 0) return;
+            if (try self.processCount() == 0) return;
             std.Thread.sleep(10 * std.time.ns_per_ms);
         }
         return error.ProcessJobTimedOut;
+    }
+
+    fn processCount(self: ProcessJob) !u32 {
+        var accounting: api.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = undefined;
+        if (api.QueryInformationJobObject(self.handle, api.JobObjectBasicAccountingInformation, &accounting, @sizeOf(@TypeOf(accounting)), null) == 0)
+            return error.QueryProcessJobFailed;
+        return accounting.ActiveProcesses;
     }
 
     pub fn exited(child: std.process.Child) !bool {

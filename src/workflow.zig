@@ -184,6 +184,17 @@ pub const App = struct {
                 for (job.sources) |source| try self.stdout.print("\t{s}", .{source});
                 try self.stdout.writeByte('\n');
             },
+            .retry_failed => {
+                var count: usize = 0;
+                for (data.jobs.items) |*job| {
+                    if (job.status != .failed) continue;
+                    job.status = .queued;
+                    job.exit_code = null;
+                    count += 1;
+                }
+                if (count != 0) try self.store.save(data);
+                try self.stdout.print("Queued {d} failed jobs\n", .{count});
+            },
             .retry, .resume_job, .remove => |id| {
                 const index = indexOfId(state.Job, data.jobs.items, id) orelse
                     return self.report("Job #{d} does not exist", .{id});
@@ -400,6 +411,7 @@ pub const App = struct {
             .stderr = self.stderr,
             .live = self.live_output,
             .control = .{ .context = &running, .read = RunningJob.readInterruption, .applied = interruption },
+            .process_group_key = if (builtin.os.tag == .windows) try self.store.directory.realpathAlloc(allocator, ".") else "",
         });
     }
 
@@ -593,6 +605,7 @@ pub const App = struct {
 
     pub fn library(self: App, command: cli.LibraryAction) !u8 {
         switch (command) {
+            .export_json => try self.writeLibrary(self.stdout),
             .list => |query| {
                 const guard = try self.store.lock();
                 defer guard.close();
@@ -659,11 +672,42 @@ pub const App = struct {
             .convert => |request| {
                 const item = try self.mediaItem(request.id, false);
                 const output = try paths.absolute(self.allocator, self.home, request.output);
+                if (fs.cwd().statFile(output)) |_| {
+                    return self.report("Choose a new output filename. The selected file already exists.", .{});
+                } else |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                }
                 const ffmpeg = try download.findFfmpeg(self.allocator, self.env, self.stderr);
                 return runProcess(self.allocator, self.env, &.{ ffmpeg, "-nostdin", "-n", "-i", item.path, output });
             },
         }
         return 0;
+    }
+
+    fn writeLibrary(self: App, output: *std.Io.Writer) !void {
+        const contents = blk: {
+            const guard = try self.store.lock();
+            defer guard.close();
+            break :blk (try self.store.load(self.allocator)).media.items;
+        };
+        try std.json.Stringify.value(.{ .version = 1, .media = contents }, .{ .whitespace = .indent_2 }, output);
+        try output.writeByte('\n');
+    }
+
+    pub fn exportLibrary(self: App, destination: []const u8) !void {
+        const path = try paths.absolute(self.allocator, self.home, destination);
+        const file = fs.createFileAbsolute(path, .{ .exclusive = true, .mode = 0o600 }) catch |err| switch (err) {
+            error.PathAlreadyExists => return self.report("Choose a new output filename. The selected file already exists.", .{}),
+            else => return err,
+        };
+        errdefer fs.deleteFileAbsolute(path) catch {};
+        defer file.close();
+        var buffer: [4096]u8 = undefined;
+        var output = file.writerStreaming(&buffer);
+        try self.writeLibrary(&output.interface);
+        try output.interface.flush();
+        try file.sync();
     }
 
     fn mediaItem(self: App, id: u64, forget: bool) !state.Media {

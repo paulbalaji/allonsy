@@ -37,6 +37,7 @@ pub const Capture = struct {
     live: bool = true,
     stderr: ?*std.Io.Writer = null,
     control: ?Control = null,
+    process_group_key: []const u8 = "",
 };
 
 pub const Interruption = enum { pause, cancel };
@@ -267,7 +268,7 @@ fn expandedArg(child_env: *std.process.EnvMap, comptime name: []const u8, value:
     return "${" ++ name ++ "}";
 }
 
-fn childEnvironment(allocator: Allocator, env: *const std.process.EnvMap) !std.process.EnvMap {
+fn childEnvironment(allocator: Allocator, env: *const std.process.EnvMap, browser_cookies: bool) !std.process.EnvMap {
     const allowed = [_][]const u8{
         "HOME",               "PATH",           "TMPDIR",     "TMP",
         "TEMP",               "LANG",           "LC_ALL",     "SSL_CERT_FILE",
@@ -285,13 +286,42 @@ fn childEnvironment(allocator: Allocator, env: *const std.process.EnvMap) !std.p
             if (env.get(key)) |value| try filtered.put(key, value);
         }
     }
+    if (builtin.os.tag == .linux and browser_cookies) {
+        const browser_context = [_][]const u8{
+            "XDG_CONFIG_HOME",          "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION",          "KDE_SESSION_VERSION",
+            "GNOME_DESKTOP_SESSION_ID", "XDG_RUNTIME_DIR",     "DBUS_SESSION_BUS_ADDRESS",
+        };
+        for (browser_context) |key| {
+            if (env.get(key)) |value| try filtered.put(key, value);
+        }
+    }
     return filtered;
 }
 
 pub fn inspect(allocator: Allocator, env: *const std.process.EnvMap, programs: Programs, source: []const u8, options: Options) !std.process.Child.RunResult {
-    var child_env = try childEnvironment(allocator, env);
+    var child_env = try childEnvironment(allocator, env, options.cookies_browser != null);
     defer child_env.deinit();
     const argv = try commandArgs(allocator, programs, "", &.{source}, options, null, &child_env);
+    if (builtin.os.tag == .windows) {
+        var child = std.process.Child.init(argv, allocator);
+        child.env_map = &child_env;
+        child.create_no_window = true;
+        child.stdin_behavior = .Ignore;
+        child.stdout_behavior = .Pipe;
+        child.stderr_behavior = .Pipe;
+        var stdout: std.ArrayList(u8) = .empty;
+        defer stdout.deinit(allocator);
+        var stderr: std.ArrayList(u8) = .empty;
+        defer stderr.deinit(allocator);
+        try child.spawn();
+        errdefer _ = child.kill() catch {};
+        try child.collectOutput(allocator, &stdout, &stderr, 16 * 1024 * 1024);
+        return .{
+            .term = try child.wait(),
+            .stdout = try stdout.toOwnedSlice(allocator),
+            .stderr = try stderr.toOwnedSlice(allocator),
+        };
+    }
     return std.process.Child.run(.{ .allocator = allocator, .argv = argv, .env_map = &child_env, .max_output_bytes = 16 * 1024 * 1024 });
 }
 
@@ -305,7 +335,7 @@ pub fn run(
     stdout: *std.Io.Writer,
     capture: ?Capture,
 ) !u8 {
-    var child_env = try childEnvironment(allocator, env);
+    var child_env = try childEnvironment(allocator, env, options.cookies_browser != null);
     defer child_env.deinit();
     const results_path = if (capture) |destination| destination.results_path else null;
     const argv = try commandArgs(allocator, programs, output_dir, sources, options, results_path, &child_env);
@@ -343,7 +373,7 @@ fn runCaptured(child: *std.process.Child, stdout: *std.Io.Writer, capture: Captu
     if (capture.control != null) {
         child.stdin_behavior = .Ignore;
         if (builtin.os.tag == .windows) {
-            process_job = try windows.ProcessJob.init();
+            process_job = try windows.ProcessJob.init(child.allocator, capture.process_group_key);
             child.start_suspended = true;
         } else child.pgid = 0;
     }
@@ -404,7 +434,10 @@ fn runCaptured(child: *std.process.Child, stdout: *std.Io.Writer, capture: Captu
                 // A child can close its pipes and continue running. Keep handling
                 // requests until it exits, and keep its ID reserved while stopping the group.
                 if (builtin.os.tag == .windows) {
-                    if (try windows.ProcessJob.exited(child.*)) return child.wait();
+                    if (try windows.ProcessJob.exited(child.*)) {
+                        try process_job.?.terminate();
+                        return child.wait();
+                    }
                 } else if (kill_at == null) {
                     const result = std.posix.waitpid(child.id, std.posix.W.NOHANG);
                     if (result.pid != 0) {
@@ -644,11 +677,32 @@ test "child environment keeps proxy and locale settings and drops unrelated vari
     try env.put("PYTHONPATH", "/unrelated");
     try env.put("ALLONSY_YTDLP_OUTPUT_TEMPLATE", "/unrelated");
 
-    var filtered = try childEnvironment(std.testing.allocator, &env);
+    var filtered = try childEnvironment(std.testing.allocator, &env, false);
     defer filtered.deinit();
     try std.testing.expectEqualStrings("http://example.test:3128", filtered.get("HTTPS_PROXY").?);
     try std.testing.expectEqualStrings("C", filtered.get("LC_ALL").?);
     try std.testing.expect(filtered.get("PYTHONPATH") == null);
     try std.testing.expect(filtered.get("ALLONSY_YTDLP_OUTPUT_TEMPLATE") == null);
     try std.testing.expect(filtered.get("HOME") == null);
+}
+
+test "browser session is passed only for an explicit browser cookie request on Linux" {
+    var env = std.process.EnvMap.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_CONFIG_HOME", "/fixture/config");
+    try env.put("DBUS_SESSION_BUS_ADDRESS", "unix:path=/fixture/bus");
+    try env.put("SSH_AUTH_SOCK", "/fixture/ssh");
+
+    var regular = try childEnvironment(std.testing.allocator, &env, false);
+    defer regular.deinit();
+    try std.testing.expect(regular.get("XDG_CONFIG_HOME") == null);
+    try std.testing.expect(regular.get("DBUS_SESSION_BUS_ADDRESS") == null);
+
+    var browser = try childEnvironment(std.testing.allocator, &env, true);
+    defer browser.deinit();
+    if (builtin.os.tag == .linux) {
+        try std.testing.expectEqualStrings("/fixture/config", browser.get("XDG_CONFIG_HOME").?);
+        try std.testing.expectEqualStrings("unix:path=/fixture/bus", browser.get("DBUS_SESSION_BUS_ADDRESS").?);
+    }
+    try std.testing.expect(browser.get("SSH_AUTH_SOCK") == null);
 }

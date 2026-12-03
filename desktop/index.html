@@ -52,8 +52,26 @@
       </form>
 
       <section id="inspection" class="panel auxiliary" aria-label="Available formats" hidden>
-        <div class="section-heading"><div><h2 id="inspection-title" tabindex="-1">Available formats</h2><p id="inspection-source"></p></div><button id="close-inspection" type="button">Close</button></div>
+        <div class="section-heading"><div><h2 id="inspection-title" tabindex="-1">Available formats</h2><p id="inspection-source"></p></div>
+          <div class="actions"><button id="edit-clips" type="button" hidden>Choose clips</button><button id="close-inspection" type="button">Close</button></div>
+        </div>
         <div id="format-list" class="format-list"></div>
+      </section>
+
+      <section id="clip-selection" class="panel auxiliary" aria-labelledby="clip-title" hidden>
+        <div class="section-heading">
+          <h2 id="clip-title" tabindex="-1">Clip ranges</h2>
+          <div class="actions">
+            <button id="close-clips" type="button">Cancel</button>
+            <button id="use-clips" class="primary" type="button" disabled>Use clips</button>
+          </div>
+        </div>
+        <div class="clip-controls">
+          <label>Start <output id="clip-start-time" for="clip-start"></output><input id="clip-start" type="range" min="0" step="1"></label>
+          <label>End <output id="clip-end-time" for="clip-end"></output><input id="clip-end" type="range" min="1" step="1"></label>
+          <button id="add-clip" type="button">Add range</button>
+        </div>
+        <ol id="clip-ranges"></ol>
       </section>
 
       <section id="playlist-selection" class="panel auxiliary" aria-labelledby="playlist-title" hidden>
@@ -69,7 +87,14 @@
       </section>
 
       <section aria-labelledby="queue-heading" class="section">
-        <div class="section-heading"><div><h2 id="queue-heading">Queue</h2><p id="queue-count">No downloads yet</p></div><button class="primary" id="run-queue" type="button" disabled>Run queue</button></div>
+        <div class="section-heading">
+          <div><h2 id="queue-heading">Queue</h2><p id="queue-count">No downloads yet</p></div>
+          <div class="actions">
+            <select id="queue-order" aria-label="Queue display order"><option value="newest">Newest</option><option value="oldest">Oldest</option><option value="status">Status</option></select>
+            <button id="retry-failed" type="button" disabled>Requeue failed</button>
+            <button class="primary" id="run-queue" type="button" aria-keyshortcuts="Meta+Enter Control+Enter" disabled>Run queue</button>
+          </div>
+        </div>
         <div id="jobs" class="panel rows"></div>
       </section>
 
@@ -86,6 +111,7 @@
         <input type="search" id="search" placeholder="Search by name, path, or tag">
         <button id="library-favorites" type="button" aria-pressed="false">Favorites</button>
         <button id="library-import" type="button">Import file</button>
+        <button id="library-export" type="button">Export list</button>
       </div>
       <form id="library-tag-editor" class="panel auxiliary" hidden>
         <h2 id="library-tag-title">Edit tags</h2>

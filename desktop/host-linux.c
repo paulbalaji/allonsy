@@ -45,7 +45,7 @@ static void reply_error(Reply *reply, const char *message) {
 static void clipboard_targets(GtkClipboard *clipboard, GdkAtom *targets, gint count, gpointer context) {
     (void)clipboard;
     Reply *reply = context;
-    const gboolean available = gtk_targets_include_text(targets, count) || gtk_targets_include_uri(targets, count);
+    const gboolean available = count > 0 && (gtk_targets_include_text(targets, count) || gtk_targets_include_uri(targets, count));
     g_autoptr(JSCValue) value = jsc_value_new_boolean(reply->context, available);
     reply_data(reply, value);
 }
@@ -72,11 +72,12 @@ static void clipboard_text(GtkClipboard *clipboard, const gchar *text, gpointer 
 
 static void choose_path(Host *host, Reply *reply, JSCValue *message, GtkFileChooserAction action) {
     const gboolean save = action == GTK_FILE_CHOOSER_ACTION_SAVE;
-    const char *title = save ? "Save converted file" : action == GTK_FILE_CHOOSER_ACTION_OPEN ? "Import a file" : "Choose destination";
+    const char *title = save ? "Save file" : action == GTK_FILE_CHOOSER_ACTION_OPEN ? "Import a file" : "Choose destination";
     GtkFileChooserNative *dialog = gtk_file_chooser_native_new(
         title, host->window, action, save ? "Save" : "Choose", "Cancel");
     GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
     if (save) {
+        gtk_file_chooser_set_do_overwrite_confirmation(chooser, FALSE);
         g_autoptr(JSCValue) name = jsc_value_object_get_property(message, "name");
         if (jsc_value_is_string(name)) {
             g_autofree gchar *value = jsc_value_to_string(name);

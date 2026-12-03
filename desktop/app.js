@@ -131,6 +131,7 @@ function render() {
   const busy = running || snapshot.worker_active;
   const queued = snapshot.jobs.filter(({ job }) => job.status === "queued").length;
   $("#run-queue").disabled = busy || queued === 0;
+  $("#retry-failed").disabled = !snapshot.jobs.some(({ job }) => job.status === "failed");
   $("#run-due").disabled = busy || snapshot.subscriptions.length === 0;
   $("#automatic-checks").checked = !!snapshot.auto_check_subscriptions;
   $("#queue-count").textContent = snapshot.jobs.length ? `${queued} queued · ${snapshot.jobs.length} total` : "No downloads yet";
@@ -145,7 +146,14 @@ function render() {
     if (!mediaByJob.has(key)) mediaByJob.set(key, []);
     mediaByJob.get(key).push(file);
   }
-  const jobs = [...snapshot.jobs].reverse().map(({ job, progress }) => {
+  const order = $("#queue-order").value;
+  const orderedJobs = [...snapshot.jobs];
+  if (order === "newest") orderedJobs.reverse();
+  if (order === "status") {
+    const rank = ["running", "queued", "paused", "failed", "complete", "cancelled"];
+    orderedJobs.sort((left, right) => rank.indexOf(left.job.status) - rank.indexOf(right.job.status));
+  }
+  const jobs = orderedJobs.map(({ job, progress }) => {
     const output = mediaByJob.get(String(job.id)) ?? [];
     const source = job.sources[0] ?? `Job ${job.id}`;
     const title = output.length === 1 ? fileName(output[0].path) : source;
@@ -229,7 +237,10 @@ function renderLibrary() {
   rows("#media", files.map(file => {
     const detail = [compactPath(file.path), ...(file.tags ?? [])].join(" · ");
     const item = row(fileName(file.path), detail);
-    const favorite = button(file.favorite ? "Remove favorite" : "Favorite", () => command("library_favorite", { id: file.id, enabled: !file.favorite }), { key: `favorite-${file.id}` });
+    const favorite = button(file.favorite ? "★" : "☆", () => command("library_favorite", { id: file.id, enabled: !file.favorite }), { key: `favorite-${file.id}` });
+    favorite.classList.add("favorite-button");
+    favorite.title = file.favorite ? "Remove favorite" : "Add favorite";
+    favorite.setAttribute("aria-label", favorite.title);
     favorite.setAttribute("aria-pressed", String(!!file.favorite));
     item.actions.append(button("Open file", () => command("open", { id: file.id }), { key: `media-${file.id}` }),
       button("Convert file", () => convertFile(file), { disabled: converting, key: `convert-${file.id}` }),
@@ -370,8 +381,76 @@ let inspectedSource = "";
 let playlistSource = "";
 let playlistPreviewSource = "";
 let selectedPlaylist = [];
+let clipDuration = 0;
+let clipDraft = [];
+let savedClips = [];
+let clipSource = "";
+const clipStart = $("#clip-start");
+const clipEnd = $("#clip-end");
+
+function clipTime(seconds) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = String(Math.floor(seconds / 60) % 60).padStart(2, "0");
+  const remainder = String(seconds % 60).padStart(2, "0");
+  return (hours ? String(hours) + ":" : "") + minutes + ":" + remainder;
+}
+
+function renderClips() {
+  $("#clip-start-time").textContent = clipTime(clipStart.valueAsNumber);
+  $("#clip-end-time").textContent = clipTime(clipEnd.valueAsNumber);
+  const endAfterStart = clipEnd.valueAsNumber > clipStart.valueAsNumber;
+  const duplicate = clipDraft.some(([start, end]) => clipStart.valueAsNumber === start && clipEnd.valueAsNumber === end);
+  $("#add-clip").disabled = !endAfterStart || duplicate || clipDraft.length >= 20;
+  $("#use-clips").disabled = clipDraft.length === 0;
+  $("#clip-ranges").replaceChildren(...clipDraft.map(([start, end], index) => {
+    const item = element("li", "", clipTime(start) + " to " + clipTime(end));
+    const remove = button("Remove range", () => {
+      clipDraft.splice(index, 1);
+      renderClips();
+      const remaining = $$("#clip-ranges button");
+      (remaining[Math.min(index, remaining.length - 1)] ?? $("#clip-title")).focus();
+    });
+    remove.setAttribute("aria-label", "Remove range " + clipTime(start) + " to " + clipTime(end));
+    item.append(remove);
+    return item;
+  }));
+}
+
+function closeClips() {
+  $("#clip-selection").hidden = true;
+  $("#edit-clips").focus();
+}
+
+$("#edit-clips").addEventListener("click", () => {
+  if (inspectedSource !== sourceField.value.trim() || !clipDuration) return;
+  clipStart.max = clipDuration - 1;
+  clipEnd.max = clipDuration;
+  clipStart.value = 0;
+  clipEnd.value = clipDuration;
+  clipDraft = [...savedClips];
+  $("#clip-selection").hidden = false;
+  renderClips();
+  $("#clip-title").focus();
+});
+for (const slider of [clipStart, clipEnd]) slider.addEventListener("input", renderClips);
+$("#add-clip").addEventListener("click", () => {
+  clipDraft.push([clipStart.valueAsNumber, clipEnd.valueAsNumber]);
+  renderClips();
+  $("#clip-ranges li:last-child button").focus();
+});
+$("#close-clips").addEventListener("click", closeClips);
+$("#use-clips").addEventListener("click", () => {
+  if (inspectedSource !== sourceField.value.trim() || pendingLinks.length > 1) return closeClips();
+  clipSource = inspectedSource;
+  savedClips = [...clipDraft];
+  clipField.value = savedClips.map(([start, end]) => clipTime(start) + "-" + clipTime(end)).join("\n");
+  $("details", composer).open = true;
+  closeClips();
+});
+
 function closeInspection() {
   $("#inspection").hidden = true;
+  $("#clip-selection").hidden = true;
   $("#inspect").focus();
 }
 
@@ -403,6 +482,8 @@ for (const form of [composer, profileEditor]) {
 }
 const audioExtraction = $("[data-option=audio_format]", composer);
 audioExtraction.prepend(new Option("Use profile setting", "inherit", true, true));
+const clipField = $("[data-option=section]", composer);
+clipField.addEventListener("input", () => { clipSource = ""; savedClips = []; });
 
 function linksIn(text) {
   const found = [];
@@ -430,7 +511,17 @@ function showPendingLinks(links) {
   pendingLinks = links;
   $("#link-review").hidden = links.length < 2;
   $("#link-count").textContent = `${links.length} links ready to queue`;
-  $("#pending-links").replaceChildren(...links.map(link => element("li", "", link)));
+  $("#pending-links").replaceChildren(...links.map((link, index) => {
+    const item = element("li");
+    const remove = button("Remove link", () => {
+      const keep = links.filter(candidate => candidate !== link);
+      stageLinks(keep);
+      $$("#pending-links button")[Math.min(index, keep.length - 1)]?.focus();
+    });
+    remove.setAttribute("aria-label", "Remove link " + (index + 1));
+    item.append(element("span", "", link), remove);
+    return item;
+  }));
   $("#inspect").disabled = links.length > 1;
   $("#inspect-playlist").disabled = links.length > 1;
 }
@@ -523,6 +614,14 @@ $("#library-import").addEventListener("click", async () => {
     notify(error.message ?? String(error), true);
   }
 });
+$("#library-export").addEventListener("click", async () => {
+  try {
+    const output = await request("save_file", { name: "allonsy-library.json" });
+    if (output) await command("library_export", { output }, "Library list saved.");
+  } catch (error) {
+    notify(error.message ?? String(error), true);
+  }
+});
 $("#cancel-library-tags").addEventListener("click", closeTags);
 tagEditor.addEventListener("submit", async event => {
   event.preventDefault();
@@ -534,6 +633,11 @@ tagEditor.addEventListener("submit", async event => {
   submit.disabled = false;
 });
 function resetSourceSelection(batch = false) {
+  if (clipSource && (sourceField.value.trim() !== clipSource || batch)) {
+    clipSource = "";
+    savedClips = [];
+    clipField.value = "";
+  }
   if (playlistPreviewSource && (sourceField.value.trim() !== playlistPreviewSource || batch)) {
     $("#playlist-selection").hidden = true;
     playlistPreviewSource = "";
@@ -548,6 +652,7 @@ function resetSourceSelection(batch = false) {
   }
   if (inspectedSource && (sourceField.value.trim() !== inspectedSource || batch)) {
     $("#inspection").hidden = true;
+    $("#clip-selection").hidden = true;
     if (!$("#selected-format").hidden) {
       $("[data-option=format]", composer).value = "";
       audioExtraction.value = "inherit";
@@ -587,6 +692,8 @@ $("#inspect").addEventListener("click", async () => {
     const media = await request("inspect", inputs);
     if (JSON.stringify(inspectionInputs()) !== JSON.stringify(inputs) || pendingLinks.length > 1) return;
     inspectedSource = source;
+    clipDuration = Number.isFinite(media.duration) ? Math.floor(media.duration) : 0;
+    $("#edit-clips").hidden = clipDuration < 1;
     const title = $("#inspection-title");
     title.textContent = media.title || "Available formats";
     $("#inspection-source").textContent = `${media.formats.length} formats`;
@@ -685,6 +792,14 @@ composer.addEventListener("submit", async event => {
   submit.disabled = false;
 });
 $("#run-queue").addEventListener("click", () => run("run", {}));
+$("#retry-failed").addEventListener("click", () => command("retry_failed", {}, "Failed jobs moved to the queue."));
+$("#queue-order").addEventListener("change", render);
+document.addEventListener("keydown", event => {
+  if (downloadsPage.hidden || event.key !== "Enter" || (!event.metaKey && !event.ctrlKey) || $("#run-queue").disabled) return;
+  if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
+  event.preventDefault();
+  run("run", {});
+});
 $("#refresh-log").addEventListener("click", () => showLog(currentLog));
 $("#close-log").addEventListener("click", () => {
   const opener = rowControl($("#jobs"), `log-${currentLog}`) ?? $("#source");

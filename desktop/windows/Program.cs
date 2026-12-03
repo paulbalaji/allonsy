@@ -19,6 +19,7 @@ internal static class Program
 internal sealed class DesktopWindow : Form
 {
     private const string Origin = "https://allonsy.test/index.html";
+    private const string ClipboardUrl = "UniformResourceLocatorW";
     private const string Bridge = """
         (() => {
           const pending = new Map();
@@ -113,7 +114,7 @@ internal sealed class DesktopWindow : Form
             }
             object response = op switch
             {
-                "clipboard_available" => new { ok = true, data = Clipboard.ContainsText() },
+                "clipboard_available" => new { ok = true, data = Clipboard.ContainsText() || Clipboard.ContainsData(ClipboardUrl) },
                 "paste_links" => new { ok = true, data = PasteLinks() },
                 "choose_directory" or "choose_file" or "save_file" => new { ok = true, data = PickPath(op, request) },
                 _ => await EngineRequest(request.GetRawText()),
@@ -129,6 +130,15 @@ internal sealed class DesktopWindow : Form
     private static string PasteLinks()
     {
         var text = Clipboard.GetText();
+        if (text.Length == 0)
+        {
+            text = Clipboard.GetData(ClipboardUrl) switch
+            {
+                string url => url,
+                MemoryStream bytes when bytes.Length <= 96 * 1024 => Encoding.Unicode.GetString(bytes.ToArray()).TrimEnd('\0'),
+                _ => "",
+            };
+        }
         if (text.Length > 48 * 1024) throw new InvalidOperationException("Paste a smaller batch of links.");
         return text;
     }
@@ -140,7 +150,7 @@ internal sealed class DesktopWindow : Form
             using var chooser = new FolderBrowserDialog();
             return chooser.ShowDialog(this) == DialogResult.OK ? chooser.SelectedPath : null;
         }
-        using FileDialog dialog = operation == "choose_file" ? new OpenFileDialog() : new SaveFileDialog();
+        using FileDialog dialog = operation == "choose_file" ? new OpenFileDialog() : new SaveFileDialog { OverwritePrompt = false };
         if (operation == "save_file" && request.TryGetProperty("name", out var name)) dialog.FileName = Path.GetFileName(name.GetString()) ?? "";
         return dialog.ShowDialog(this) == DialogResult.OK ? dialog.FileName : null;
     }

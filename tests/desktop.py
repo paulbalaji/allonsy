@@ -106,6 +106,10 @@ def main():
         updated = request("snapshot")["data"]["media"][0]
         assert updated["favorite"] and updated["tags"] == ["Coast", "field notes"]
         assert files[0]["path"] in run_cli("library", "list", "field notes")
+        exported = Path(directory) / "library.json"
+        assert request("library_export", output=str(exported))["ok"]
+        assert json.loads(exported.read_text(encoding="utf-8")) == json.loads(run_cli("library", "export"))
+        assert not request("library_export", output=str(exported))["ok"]
         print("Desktop engine and CLI share queue, profiles, subscriptions, and library")
 
 

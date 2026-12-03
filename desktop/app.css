@@ -52,6 +52,7 @@ main { padding: 34px clamp(21px, 4vw, 42px) 38px; min-width: 0; }
 .intake-review { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
 #pending-links { max-height: 140px; overflow: auto; padding-left: 22px; margin: 0; overflow-wrap: anywhere; }
 #pending-links li + li { margin-top: 5px; }
+#pending-links li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; }
 .composer.accepting-drop { outline: 2px solid var(--mint); outline-offset: 2px; background: #20352e; }
 .settings-row { display: flex; flex-wrap: wrap; align-items: end; gap: 9px; margin-top: 12px; }
 .settings-row label { min-width: 145px; }
@@ -65,6 +66,12 @@ details .options-grid { margin-top: 13px; }
 .checkboxes { display: flex; flex-wrap: wrap; gap: 9px 16px; margin-top: 12px; }
 .checkboxes label { display: flex; align-items: center; gap: 6px; }
 .automatic-checks { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.clip-controls { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 12px; }
+.clip-controls label { display: grid; grid-template-columns: 1fr auto; gap: 4px; }
+.clip-controls input { grid-column: 1 / -1; min-height: 24px; padding: 0; accent-color: var(--mint); }
+.clip-controls output, #clip-ranges { font-family: var(--mono); }
+#clip-ranges li { margin-top: 8px; }
+#clip-ranges button { margin-left: 10px; }
 input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; margin: 0; accent-color: var(--mint); }
 .section { margin-top: 29px; }
 .section-heading { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
@@ -98,6 +105,7 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 .actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
 .row > .actions { flex: 0 0 auto; }
 .actions button { min-height: 30px; padding: 5px 9px; font-size: 12px; }
+.actions select { width: auto; min-height: 30px; padding: 4px 7px; font-size: 12px; }
 .status { color: var(--queue-accent); font: 12px/1.35 var(--mono); white-space: nowrap; }
 .queue-row > progress {
   -webkit-appearance: none;
@@ -121,11 +129,13 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 .notice.error { color: var(--danger); background: #322422; border-left-color: var(--danger); }
 .format-list { max-height: 270px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; }
 #playlist-entries label { display: flex; align-items: center; gap: 10px; font-weight: 500; overflow-wrap: anywhere; }
-.search-row { display: grid; grid-template-columns: minmax(0, 440px) auto auto; justify-content: start; gap: 7px; margin-bottom: 13px; }
+.search-row { display: grid; grid-template-columns: minmax(0, 440px) repeat(3, auto); justify-content: start; gap: 7px; margin-bottom: 13px; }
 .search-row label { grid-column: 1 / -1; }
 #library-tag-editor { margin-bottom: 13px; }
 #library-tag-editor .actions { margin-top: 12px; }
 #media .actions { max-width: 58%; }
+#media .favorite-button { font-size: 17px; line-height: 1; padding-inline: 8px; }
+#media .favorite-button[aria-pressed="true"] { color: var(--mint); }
 button[aria-pressed="true"] { border-color: var(--mint); }
 #log-lines { max-height: 280px; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; padding: 11px; background: var(--input); border-radius: 4px; font: 12px/1.55 var(--mono); }
 @media (max-width: 850px) {

@@ -38,8 +38,20 @@ test("previews pasted and dropped links before adding a batch to the queue", asy
   expect(desktop.calls).toEqual([]);
   await page.getByRole("button", { name: "Paste links" }).click();
   await expect(page.getByText("2 links ready to queue")).toBeVisible();
-  await expect(page.locator("#pending-links li")).toHaveText([first, second]);
+  await expect(page.locator("#pending-links li span")).toHaveText([first, second]);
   await expect(page.getByRole("button", { name: "Inspect formats" })).toBeDisabled();
+  expect(desktop.calls.map(call => call.op)).toEqual(["paste_links"]);
+
+  const keyboardData = await page.evaluateHandle(value => {
+    const data = new DataTransfer();
+    data.setData("text/plain", value);
+    return data;
+  }, second);
+  const navigation = page.getByRole("button", { name: "Downloads", exact: true });
+  await navigation.focus();
+  await navigation.dispatchEvent("paste", { clipboardData: keyboardData });
+  await expect(page.getByLabel("Source", { exact: true })).toHaveValue(second);
+  await expect(page.locator("#link-review")).toBeHidden();
   expect(desktop.calls.map(call => call.op)).toEqual(["paste_links"]);
 
   const dataTransfer = await page.evaluateHandle(({ first, second }) => {
@@ -52,7 +64,7 @@ test("previews pasted and dropped links before adding a batch to the queue", asy
   await expect(page.locator("#composer")).toHaveClass(/accepting-drop/);
   await downloads.dispatchEvent("drop", { dataTransfer });
   await expect(page.locator("#composer")).not.toHaveClass(/accepting-drop/);
-  await expect(page.locator("#pending-links li")).toHaveText([second, first]);
+  await expect(page.locator("#pending-links li span")).toHaveText([second, first]);
   await page.locator("#composer [type=submit]").click();
   await expect(page.locator("#jobs .queue-row")).toHaveCount(2);
   expect(desktop.calls.at(-1)).toMatchObject({ op: "enqueue_batch", sources: [second, first] });
@@ -70,6 +82,30 @@ test("queues only the selected playlist positions", async ({ page, desktop }) =>
   await page.locator("#composer [type=submit]").click();
   await expect.poll(() => desktop.calls.at(-1)).toMatchObject({
     op: "enqueue", source, options: { playlist: true, playlist_items: "3" },
+  });
+});
+
+test("selects multiple clip ranges with keyboard controls", async ({ page, desktop }) => {
+  const source = "https://media.example.test/chapters";
+  desktop.handlers.set("inspect", () => ({ title: "Chapter selections", duration: 45, formats: [] }));
+  desktop.handlers.set("enqueue", () => ({ id: 1 }));
+  await page.getByLabel("Source", { exact: true }).fill(source);
+  await page.getByRole("button", { name: "Inspect formats" }).click();
+  await page.getByRole("button", { name: "Choose clips" }).click();
+  const start = page.locator("#clip-start");
+  const end = page.locator("#clip-end");
+  await end.press("Home");
+  await end.press("ArrowRight");
+  await page.getByRole("button", { name: "Add range" }).click();
+  await start.press("ArrowRight");
+  await start.press("ArrowRight");
+  await end.press("End");
+  await page.getByRole("button", { name: "Add range" }).click();
+  await page.getByRole("button", { name: "Use clips" }).click();
+  await expect(page.locator("#composer").getByRole("textbox", { name: /Clip ranges/ })).toHaveValue("00:00-00:02\n00:02-00:45");
+  await page.locator("#composer [type=submit]").click();
+  await expect.poll(() => desktop.calls.at(-1)).toMatchObject({
+    op: "enqueue", source, options: { sections: ["*00:00-00:02", "*00:02-00:45"] },
   });
 });
 

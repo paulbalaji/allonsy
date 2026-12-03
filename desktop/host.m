@@ -1,10 +1,11 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 
-@interface AllonsyHost : NSObject <NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandlerWithReply>
+@interface AllonsyHost : NSObject <NSApplicationDelegate, NSOpenSavePanelDelegate, WKNavigationDelegate, WKScriptMessageHandlerWithReply>
 @property(nonatomic) NSWindow *window;
 @property(nonatomic) NSURL *page;
 @property(nonatomic) NSURL *engine;
+@property(nonatomic) BOOL smoke;
 @end
 
 @implementation AllonsyHost
@@ -32,6 +33,11 @@
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    if (self.smoke) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            exit(1);
+        });
+    }
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
@@ -45,6 +51,18 @@
     NSURL *url = navigationAction.request.URL;
     BOOL allowed = url.isFileURL && [url.path isEqualToString:self.page.path] && navigationAction.targetFrame.isMainFrame;
     decisionHandler(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)navigation;
+    if (!self.smoke) return;
+    NSString *script = @"const reply = await window.webkit.messageHandlers.allonsy.postMessage({ op: 'snapshot' });"
+        "return JSON.parse(reply).ok && typeof linksIn === 'function' && getComputedStyle(document.body).display === 'grid';";
+    [webView callAsyncJavaScript:script arguments:@{} inFrame:nil inContentWorld:WKContentWorld.pageWorld
+        completionHandler:^(id result, NSError *error) {
+        if (error != nil) fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
+        exit(error == nil && [result isEqual:@YES] ? 0 : 1);
+    }];
 }
 
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message
@@ -85,6 +103,7 @@
     if ([message.body[@"op"] isEqual:@"save_file"]) {
         NSSavePanel *panel = NSSavePanel.savePanel;
         panel.canCreateDirectories = YES;
+        panel.delegate = self;
         id name = message.body[@"name"];
         if ([name isKindOfClass:NSString.class]) panel.nameFieldStringValue = [name lastPathComponent];
         [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
@@ -128,6 +147,15 @@
     });
 }
 
+- (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)error {
+    (void)sender;
+    if (![NSFileManager.defaultManager fileExistsAtPath:url.path]) return YES;
+    if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError userInfo:@{
+        NSLocalizedDescriptionKey: @"Choose a new output filename. The selected file already exists."
+    }];
+    return NO;
+}
+
 @end
 
 static void setupMenu(void) {
@@ -152,6 +180,7 @@ int main(void) {
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
         AllonsyHost *host = [AllonsyHost new];
+        host.smoke = [NSProcessInfo.processInfo.arguments containsObject:@"--smoke-test"];
         app.delegate = host;
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         setupMenu();

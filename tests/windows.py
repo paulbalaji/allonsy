@@ -42,7 +42,7 @@ def main():
                                     capture_output=True, env=env, check=True, timeout=15)
             return json.loads(result.stdout)
 
-        queued = request("enqueue", source="https://example.test/test-video")
+        queued = request("enqueue", source="https://example.test/quiet")
         job_id = queued["data"]["id"]
         for action in ("pause", "cancel", "worker_crash"):
             if action != "pause":
@@ -54,9 +54,12 @@ def main():
                 job_id = request("enqueue", source="https://example.test/recovery")["data"]["id"]
             with subprocess.Popen([cli, "queue", "run", str(job_id)], env=env) as run:
                 tree = []
+                pids = []
                 try:
                     for name in ("downloader", "child"):
-                        process = kernel.OpenProcess(0x00100000, False, wait_for_pid(home / name))  # SYNCHRONIZE
+                        pid = wait_for_pid(home / name)
+                        pids.append(pid)
+                        process = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
                         assert process
                         tree.append(process)
                     snapshot = request("snapshot")["data"]
@@ -66,19 +69,22 @@ def main():
                         stale = request("cancel", id=job_id, attempt=active["attempt"] - 1)
                         assert not stale["ok"]
                     if action == "worker_crash":
+                        (home / "previous-pids").write_text("\n".join(map(str, pids)), encoding="ascii")
+                        following = request("enqueue", source="https://example.test/after-crash")["data"]["id"]
                         run.kill()
                     else:
                         assert request(action, id=job_id, attempt=active["attempt"])["ok"]
                     code = run.wait(timeout=12)
                     assert code != 0 if action == "worker_crash" else code == 0
+                    if action == "worker_crash":
+                        subprocess.run([cli, "queue", "run", str(following)], env=env, check=True, timeout=15)
                     for process in tree:
                         assert kernel.WaitForSingleObject(process, 5000) == 0
-                    if action == "worker_crash":
-                        subprocess.run([cli, "queue", "run"], env=env, check=True, timeout=15)
                     state = request("snapshot")["data"]
                     assert not state["worker_active"]
                     expected = {"pause": "paused", "cancel": "cancelled", "worker_crash": "failed"}
-                    assert state["jobs"][-1]["job"]["status"] == expected[action]
+                    previous = next(view["job"] for view in state["jobs"] if view["job"]["id"] == job_id)
+                    assert previous["status"] == expected[action]
                 finally:
                     if run.poll() is None:
                         run.kill()

@@ -14,6 +14,7 @@ const Request = struct {
         enqueue_batch,
         run,
         retry,
+        retry_failed,
         pause,
         resume_job,
         cancel,
@@ -29,6 +30,7 @@ const Request = struct {
         subscription_auto_check,
         convert,
         library_import,
+        library_export,
         library_favorite,
         library_tags,
     },
@@ -59,6 +61,7 @@ const Format = struct {
 
 const MediaInfo = struct {
     title: ?[]const u8 = null,
+    duration: ?f64 = null,
     formats: []Format = &.{},
     entries: []const ?MediaInfo = &.{},
 };
@@ -161,6 +164,7 @@ fn act(app: App, request: Request) !void {
             try checkStatus(try app.queue(.{ .retry = id }));
             if (try app.runQueue(id) != 0) return error.JobFailed;
         },
+        .retry_failed => try checkStatus(try app.queue(.retry_failed)),
         .pause, .cancel => try app.interruptJob(request.id orelse return error.MissingId, request.attempt, if (request.op == .pause) .pause else .cancel),
         .resume_job => {
             const id = request.id orelse return error.MissingId;
@@ -175,6 +179,7 @@ fn act(app: App, request: Request) !void {
             .output = try required(request.output, error.MissingOutput),
         } })),
         .library_import => try checkStatus(try app.library(.{ .import_file = try required(request.source, error.MissingSource) })),
+        .library_export => try app.exportLibrary(try required(request.output, error.MissingOutput)),
         .library_favorite => try checkStatus(try app.library(.{ .favorite = .{
             .id = request.id orelse return error.MissingId,
             .enabled = request.enabled,
@@ -256,7 +261,7 @@ fn snapshot(app: App, output: *std.Io.Writer) !void {
 fn writeFormats(allocator: std.mem.Allocator, json: []const u8, output: *std.Io.Writer) !void {
     const media = try std.json.parseFromSliceLeaky(MediaInfo, allocator, json, .{ .ignore_unknown_fields = true });
     const playable = playableMedia(media) orelse return error.NoFormats;
-    try respond(output, .{ .title = playable.title, .formats = playable.formats });
+    try respond(output, .{ .title = playable.title, .duration = playable.duration, .formats = playable.formats });
 }
 
 fn writePlaylist(allocator: std.mem.Allocator, json_lines: []const u8, output: *std.Io.Writer) !void {
@@ -294,7 +299,7 @@ fn playableMedia(media: MediaInfo) ?MediaInfo {
         media.formats[count] = format;
         count += 1;
     }
-    if (count > 0) return .{ .title = media.title, .formats = media.formats[0..count] };
+    if (count > 0) return .{ .title = media.title, .duration = media.duration, .formats = media.formats[0..count] };
     for (media.entries) |entry| if (entry) |item| {
         if (playableMedia(item)) |playable| return playable;
     };
@@ -340,12 +345,13 @@ test "format inspection skips storyboards and retains media with unknown codecs"
     const parsed = try std.json.parseFromSlice(MediaInfo, std.testing.allocator,
         \\{"entries":[null,
         \\  {"formats":[{"format_id":"sb1","vcodec":"none","acodec":"none"}]},
-        \\  {"title":"Clip","formats":[{"format_id":"sb0","vcodec":"none","acodec":"none"},
+        \\  {"title":"Clip","duration":42.5,"formats":[{"format_id":"sb0","vcodec":"none","acodec":"none"},
         \\  {"format_id":"137","vcodec":"avc1","acodec":"none"},{"format_id":"source"}]}]}
     , .{});
     defer parsed.deinit();
     const media = playableMedia(parsed.value).?;
     try std.testing.expectEqualStrings("Clip", media.title.?);
+    try std.testing.expectEqual(@as(?f64, 42.5), media.duration);
     try std.testing.expectEqual(@as(usize, 2), media.formats.len);
     try std.testing.expectEqualStrings("137", media.formats[0].format_id);
     try std.testing.expectEqualStrings("source", media.formats[1].format_id);
