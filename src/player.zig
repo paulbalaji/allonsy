@@ -395,13 +395,15 @@ const app_origin = switch (builtin.os.tag) {
 
 fn handleRequest(session: *Session, stream: std.net.Stream) !void {
     var buffer: [8192]u8 = undefined;
+    var socket_reader = stream.reader(&.{});
     var received: usize = 0;
     var timer = try std.time.Timer.start();
     const length = while (!session.stopping.load(.acquire) and timer.read() < 2 * std.time.ns_per_s) {
         if (std.mem.indexOf(u8, buffer[0..received], "\r\n\r\n")) |end| break end + 4;
         if (received == buffer.len) return;
         if (!try readable(stream, 100)) continue;
-        const count = try stream.read(buffer[received..]);
+        var destinations = [_][]u8{buffer[received..]};
+        const count = try socket_reader.interface().readVec(&destinations);
         if (count == 0) return;
         received += count;
     } else return;
