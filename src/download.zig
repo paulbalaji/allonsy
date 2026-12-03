@@ -1,0 +1,488 @@
+const std = @import("std");
+const builtin = @import("builtin");
+
+const Allocator = std.mem.Allocator;
+
+pub const Programs = struct {
+    yt_dlp: []const u8,
+    ffmpeg: []const u8,
+    deno: []const u8,
+};
+
+pub const Options = struct {
+    output_dir: ?[]const u8 = null,
+    format: ?[]const u8 = null,
+    container: ?[]const u8 = null,
+    audio_format: ?[]const u8 = null,
+    playlist: bool = false,
+    playlist_items: ?[]const u8 = null,
+    subtitle_languages: ?[]const u8 = null,
+    auto_subs: bool = false,
+    thumbnail: bool = false,
+    info_json: bool = false,
+    section: ?[]const u8 = null,
+    rate_limit: ?[]const u8 = null,
+    archive: ?[]const u8 = null,
+    inspection: enum { none, formats, playlist } = .none,
+};
+
+pub const Capture = struct {
+    log: *std.Io.Writer,
+    results_path: []const u8,
+    live: bool = true,
+    stderr: ?*std.Io.Writer = null,
+};
+
+pub fn findPrograms(
+    allocator: Allocator,
+    env: *const std.process.EnvMap,
+    home: []const u8,
+    stderr: *std.Io.Writer,
+) !Programs {
+    const installed_yt_dlp = try std.fs.path.join(allocator, &.{ home, ".local", "bin", "yt-dlp" });
+    const path = searchPath(env);
+    return .{
+        .yt_dlp = try requireProgram(allocator, "yt-dlp", &.{installed_yt_dlp}, path, stderr),
+        .ffmpeg = try findFfmpeg(allocator, env, stderr),
+        .deno = try requireProgram(allocator, "deno", &.{
+            "/opt/homebrew/bin/deno",
+            "/usr/local/bin/deno",
+        }, if (builtin.os.tag == .linux) path else null, stderr),
+    };
+}
+
+pub fn findFfmpeg(allocator: Allocator, env: *const std.process.EnvMap, stderr: *std.Io.Writer) ![]const u8 {
+    return requireProgram(allocator, "ffmpeg", &.{
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+    }, searchPath(env), stderr);
+}
+
+fn searchPath(env: *const std.process.EnvMap) []const u8 {
+    return env.get("PATH") orelse "/bin:/usr/bin";
+}
+
+fn requireProgram(
+    allocator: Allocator,
+    name: []const u8,
+    preferred: []const []const u8,
+    path: ?[]const u8,
+    stderr: *std.Io.Writer,
+) ![]const u8 {
+    if (try findExecutable(allocator, name, preferred, path)) |executable| return executable;
+    try stderr.print("Missing required program: {s}. {s}\n", .{
+        name,
+        if (builtin.os.tag == .macos) "Run the Allonsy installer again." else "Install it and rerun Allonsy.",
+    });
+    try stderr.flush();
+    return error.MissingProgram;
+}
+
+fn findExecutable(
+    allocator: Allocator,
+    name: []const u8,
+    preferred: []const []const u8,
+    search_path: ?[]const u8,
+) !?[]const u8 {
+    for (preferred) |candidate| {
+        if (isExecutable(candidate)) return candidate;
+    }
+
+    const path = search_path orelse return null;
+    if (path.len == 0) return null;
+    var entries = std.mem.splitScalar(u8, path, ':');
+    while (entries.next()) |entry| {
+        // An empty component denotes the working directory. Include the slash
+        // so the child starts the selected executable without another PATH lookup.
+        const directory = if (entry.len == 0) "." else entry;
+        const candidate = try std.fs.path.join(allocator, &.{ directory, name });
+        if (isExecutable(candidate)) return candidate;
+        allocator.free(candidate);
+    }
+    return null;
+}
+
+fn isExecutable(path: []const u8) bool {
+    const stat = std.fs.cwd().statFile(path) catch return false;
+    if (stat.kind != .file) return false;
+    std.posix.access(path, std.posix.X_OK) catch return false;
+    return true;
+}
+
+fn normalizeSource(allocator: Allocator, source: []const u8) ![]const u8 {
+    if (source.len != 11) return source;
+    for (source) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return source;
+    }
+    return std.mem.concat(allocator, u8, &.{ "https://youtu.be/", source });
+}
+
+fn commandArgs(
+    allocator: Allocator,
+    programs: Programs,
+    output_dir: []const u8,
+    sources: []const []const u8,
+    options: Options,
+    results_path: ?[]const u8,
+    child_env: *std.process.EnvMap,
+) ![]const []const u8 {
+    const deno = try std.mem.concat(allocator, u8, &.{ "deno:", programs.deno });
+    var argv: std.ArrayList([]const u8) = .empty;
+    const playlist = options.playlist or options.playlist_items != null or options.inspection == .playlist;
+    try argv.appendSlice(allocator, &.{
+        programs.yt_dlp,
+        "--ignore-config",
+        "--no-plugin-dirs",
+        if (playlist) "--yes-playlist" else "--no-playlist",
+        "--ffmpeg-location",
+        try expandedArg(child_env, "ALLONSY_YTDLP_FFMPEG_PATH", programs.ffmpeg),
+        "--js-runtimes",
+        deno,
+    });
+    // --no-playlist only disambiguates links to a video within a playlist.
+    // A playlist-only link also needs a limit unless the user opted in.
+    const default_items: ?[]const u8 = if (!playlist and options.inspection == .none) "1" else null;
+    if (options.playlist_items orelse default_items) |items| {
+        try argv.appendSlice(allocator, &.{ "--playlist-items", items });
+    }
+
+    switch (options.inspection) {
+        .none => try appendDownloadArgs(allocator, &argv, output_dir, options, results_path, child_env),
+        .formats => try argv.appendSlice(allocator, &.{ "--simulate", "--list-formats" }),
+        .playlist => try argv.appendSlice(allocator, &.{ "--simulate", "--flat-playlist", "--dump-json" }),
+    }
+
+    // Keep every source positional, even when it starts with a dash.
+    try argv.append(allocator, "--");
+    for (sources) |source| {
+        try argv.append(allocator, try normalizeSource(allocator, source));
+    }
+    return argv.items;
+}
+
+fn appendDownloadArgs(
+    allocator: Allocator,
+    argv: *std.ArrayList([]const u8),
+    output_dir: []const u8,
+    options: Options,
+    results_path: ?[]const u8,
+    child_env: *std.process.EnvMap,
+) !void {
+    // yt-dlp treats the whole output path as a template, including the directory.
+    const escaped_dir = try std.mem.replaceOwned(u8, allocator, output_dir, "%", "%%");
+    defer allocator.free(escaped_dir);
+    // Leave room for the ID, section, format-specific suffixes and .part.
+    const filename = if (options.section != null)
+        "%(title).110B [%(id).45B] [%(section_start)s-%(section_end)s].%(ext)s"
+    else
+        "%(title).150B [%(id).45B].%(ext)s";
+    const output = try std.fs.path.join(allocator, &.{ escaped_dir, filename });
+    const container = options.container orelse "mkv";
+    const default_format = if (options.audio_format != null)
+        "bestaudio/best"
+    else if (std.mem.eql(u8, container, "webm"))
+        "bestvideo[ext=webm]+bestaudio[ext=webm]/best[ext=webm]"
+    else
+        "bestvideo+bestaudio/best";
+    try argv.appendSlice(allocator, &.{
+        "--continue",
+        "--no-overwrites",
+        "--no-post-overwrites",
+        "--check-formats",
+        "--embed-metadata",
+        "--embed-chapters",
+        "--format",
+        options.format orelse default_format,
+        "--output",
+        try expandedArg(child_env, "ALLONSY_YTDLP_OUTPUT_TEMPLATE", output),
+    });
+    if (options.audio_format) |audio_format| {
+        try argv.appendSlice(allocator, &.{ "--extract-audio", "--audio-format", audio_format });
+    } else {
+        try argv.appendSlice(allocator, &.{ "--merge-output-format", container, "--remux-video", container });
+    }
+    if (options.subtitle_languages) |languages| {
+        try argv.appendSlice(allocator, &.{ "--write-subs", "--sub-langs", languages });
+    }
+    if (options.auto_subs) try argv.append(allocator, "--write-auto-subs");
+    if (options.thumbnail) try argv.append(allocator, "--write-thumbnail");
+    if (options.info_json) try argv.append(allocator, "--write-info-json");
+    if (options.section) |section| try argv.appendSlice(allocator, &.{ "--download-sections", section });
+    if (options.rate_limit) |rate| try argv.appendSlice(allocator, &.{ "--limit-rate", rate });
+    if (options.archive) |archive| {
+        try argv.appendSlice(allocator, &.{ "--download-archive", try expandedArg(child_env, "ALLONSY_YTDLP_ARCHIVE_PATH", archive) });
+    }
+    if (results_path) |path| {
+        const escaped_path = try std.mem.replaceOwned(u8, allocator, path, "%", "%%");
+        try argv.appendSlice(allocator, &.{
+            "--no-simulate",   "--progress",              "--newline",
+            "--print-to-file", "after_move:%(filepath)j", try expandedArg(child_env, "ALLONSY_YTDLP_RESULTS_TEMPLATE", escaped_path),
+        });
+    }
+}
+
+fn expandedArg(child_env: *std.process.EnvMap, comptime name: []const u8, value: []const u8) ![]const u8 {
+    // yt-dlp expands environment variables in paths. Expansion is single-pass,
+    // so supplying a path as a value keeps literal dollar signs intact.
+    if (std.mem.indexOfScalar(u8, value, '$') == null) return value;
+    try child_env.put(name, value);
+    return "${" ++ name ++ "}";
+}
+
+fn childEnvironment(allocator: Allocator, env: *const std.process.EnvMap) !std.process.EnvMap {
+    const allowed = [_][]const u8{
+        "HOME",               "PATH",           "TMPDIR",     "TMP",
+        "TEMP",               "LANG",           "LC_ALL",     "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY",
+        "ALL_PROXY",          "NO_PROXY",       "http_proxy", "https_proxy",
+        "all_proxy",          "no_proxy",
+    };
+    var filtered = std.process.EnvMap.init(allocator);
+    errdefer filtered.deinit();
+    for (allowed) |key| {
+        if (env.get(key)) |value| try filtered.put(key, value);
+    }
+    return filtered;
+}
+
+pub fn run(
+    allocator: Allocator,
+    env: *const std.process.EnvMap,
+    programs: Programs,
+    output_dir: []const u8,
+    sources: []const []const u8,
+    options: Options,
+    stdout: *std.Io.Writer,
+    capture: ?Capture,
+) !u8 {
+    var child_env = try childEnvironment(allocator, env);
+    defer child_env.deinit();
+    const results_path = if (capture) |destination| destination.results_path else null;
+    const argv = try commandArgs(allocator, programs, output_dir, sources, options, results_path, &child_env);
+
+    if (options.inspection == .none and (capture == null or capture.?.live)) {
+        if (options.format == null and options.audio_format == null) {
+            try stdout.print("Allons-y! Saving maximum-quality media to {s}\n", .{output_dir});
+        } else {
+            try stdout.print("Allons-y! Saving media to {s}\n", .{output_dir});
+        }
+        try stdout.flush();
+    }
+
+    var child = std.process.Child.init(argv, allocator);
+    child.env_map = &child_env;
+    const term = if (capture) |destination|
+        try runCaptured(&child, stdout, destination)
+    else
+        try child.spawnAndWait();
+    return switch (term) {
+        .Exited => |status| status,
+        .Signal => |signal| @intCast(@min(255, 128 + signal)),
+        .Stopped, .Unknown => 1,
+    };
+}
+
+fn runCaptured(child: *std.process.Child, stdout: *std.Io.Writer, capture: Capture) !std.process.Child.Term {
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Pipe;
+    try child.spawn();
+    errdefer _ = child.kill() catch {};
+
+    const Streams = enum { stdout, stderr };
+    var poller = std.Io.poll(child.allocator, Streams, .{
+        .stdout = child.stdout.?,
+        .stderr = child.stderr.?,
+    });
+    defer poller.deinit();
+    while (try poller.poll()) {
+        for ([_]Streams{ .stdout, .stderr }) |stream| {
+            const reader = poller.reader(stream);
+            const bytes = reader.buffered();
+            try capture.log.writeAll(bytes);
+            if (capture.live) {
+                const terminal = if (stream == .stderr) capture.stderr orelse stdout else stdout;
+                try terminal.writeAll(bytes);
+                try terminal.flush();
+            }
+            reader.tossBuffered();
+        }
+        try capture.log.flush();
+    }
+    return child.wait();
+}
+
+test "executable lookup prefers an executable file and can disable PATH fallback" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const temp_path = try temp.dir.realpathAlloc(allocator, ".");
+
+    var preferred = try temp.dir.createFile("preferred", .{});
+    defer preferred.close();
+    try preferred.chmod(0o755);
+    var fallback = try temp.dir.createFile("tool", .{});
+    defer fallback.close();
+    try fallback.chmod(0o755);
+
+    const preferred_path = try std.fs.path.join(allocator, &.{ temp_path, "preferred" });
+    const fallback_path = try std.fs.path.join(allocator, &.{ temp_path, "tool" });
+    try std.testing.expectEqualStrings(preferred_path, (try findExecutable(allocator, "tool", &.{preferred_path}, temp_path)).?);
+    try preferred.chmod(0o644);
+    try std.testing.expect(try findExecutable(allocator, "tool", &.{preferred_path}, null) == null);
+    try std.testing.expectEqualStrings(fallback_path, (try findExecutable(allocator, "tool", &.{preferred_path}, temp_path)).?);
+}
+
+test "download arguments preserve streams and keep all sources positional" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const expected = [_][]const u8{
+        "/tools/yt-dlp",
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--no-playlist",
+        "--ffmpeg-location",
+        "/tools/ffmpeg",
+        "--js-runtimes",
+        "deno:/tools/deno",
+        "--playlist-items",
+        "1",
+        "--continue",
+        "--no-overwrites",
+        "--no-post-overwrites",
+        "--check-formats",
+        "--embed-metadata",
+        "--embed-chapters",
+        "--format",
+        "bestvideo+bestaudio/best",
+        "--output",
+        "/test dir/90%%/%(title).150B [%(id).45B].%(ext)s",
+        "--merge-output-format",
+        "mkv",
+        "--remux-video",
+        "mkv",
+        "--",
+        "https://youtu.be/-ABCDEFGHIJ",
+        "https://youtu.be/hHAziowW_Vg",
+        "https://youtu.be/dQw4w9WgXcQ",
+        "--example-flag with a space",
+        "ABCDEFGHIJ!",
+    };
+    const programs: Programs = .{ .yt_dlp = "/tools/yt-dlp", .ffmpeg = "/tools/ffmpeg", .deno = "/tools/deno" };
+    var env = std.process.EnvMap.init(arena.allocator());
+    const argv = try commandArgs(arena.allocator(), programs, "/test dir/90%", &.{
+        "-ABCDEFGHIJ", "hHAziowW_Vg", "https://youtu.be/dQw4w9WgXcQ", "--example-flag with a space", "ABCDEFGHIJ!",
+    }, .{}, null, &env);
+    try std.testing.expectEqual(expected.len, argv.len);
+    for (expected, argv) |want, actual| try std.testing.expectEqualStrings(want, actual);
+}
+
+test "configured media and inspection modes generate the corresponding yt-dlp options" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var env = std.process.EnvMap.init(allocator);
+    const programs: Programs = .{ .yt_dlp = "/tools/yt-dlp", .ffmpeg = "/tools/ffmpeg", .deno = "/tools/deno" };
+    const download = try commandArgs(allocator, programs, "/test", &.{"example.test"}, .{
+        .playlist_items = "1:3",
+        .audio_format = "opus",
+        .subtitle_languages = "en,fr",
+        .auto_subs = true,
+        .thumbnail = true,
+        .info_json = true,
+        .section = "*10-20",
+        .rate_limit = "2M",
+        .archive = "/test/archive.txt",
+    }, "/test/paths.jsonl", &env);
+    const expected = [_]struct { []const u8, []const u8 }{
+        .{ "--playlist-items", "1:3" },
+        .{ "--format", "bestaudio/best" },
+        .{ "--audio-format", "opus" },
+        .{ "--sub-langs", "en,fr" },
+        .{ "--download-sections", "*10-20" },
+        .{ "--limit-rate", "2M" },
+        .{ "--download-archive", "/test/archive.txt" },
+        .{ "--print-to-file", "after_move:%(filepath)j" },
+    };
+    for (expected) |pair| {
+        const i = indexOfArg(download, pair[0]) orelse return error.ArgumentNotFound;
+        try std.testing.expectEqualStrings(pair[1], download[i + 1]);
+    }
+    for ([_][]const u8{ "--yes-playlist", "--extract-audio", "--write-subs", "--write-auto-subs", "--write-thumbnail", "--write-info-json", "--no-simulate" }) |flag| {
+        try std.testing.expect(indexOfArg(download, flag) != null);
+    }
+    try std.testing.expect(indexOfArg(download, "--remux-video") == null);
+
+    const inspection = try commandArgs(allocator, programs, "/test", &.{"example.test"}, .{
+        .inspection = .playlist,
+        .archive = "/test/archive.txt",
+    }, "/test/paths.jsonl", &env);
+    for ([_][]const u8{ "--yes-playlist", "--flat-playlist", "--simulate", "--dump-json" }) |flag| {
+        try std.testing.expect(indexOfArg(inspection, flag) != null);
+    }
+    for ([_][]const u8{ "--no-simulate", "--output", "--download-archive", "--print-to-file", "--playlist-items" }) |flag| {
+        try std.testing.expect(indexOfArg(inspection, flag) == null);
+    }
+}
+
+test "variable expansion retains literal dollar signs in paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var env = std.process.EnvMap.init(allocator);
+    const programs: Programs = .{ .yt_dlp = "/tools/yt-dlp", .ffmpeg = "/$HOME/ffmpeg", .deno = "/tools/deno" };
+    const argv = try commandArgs(allocator, programs, "/media/$HOME/90%", &.{"example.test"}, .{
+        .archive = "/state/$PATH/downloads.txt",
+    }, "/state/80%/$PATH/results.jsonl", &env);
+    const output = indexOfArg(argv, "--output") orelse return error.ArgumentNotFound;
+    const print_to_file = indexOfArg(argv, "--print-to-file") orelse return error.ArgumentNotFound;
+    const archive = indexOfArg(argv, "--download-archive") orelse return error.ArgumentNotFound;
+    const ffmpeg = indexOfArg(argv, "--ffmpeg-location") orelse return error.ArgumentNotFound;
+    try std.testing.expectEqualStrings("${ALLONSY_YTDLP_OUTPUT_TEMPLATE}", argv[output + 1]);
+    try std.testing.expectEqualStrings("${ALLONSY_YTDLP_RESULTS_TEMPLATE}", argv[print_to_file + 2]);
+    try std.testing.expectEqualStrings("${ALLONSY_YTDLP_ARCHIVE_PATH}", argv[archive + 1]);
+    try std.testing.expectEqualStrings("${ALLONSY_YTDLP_FFMPEG_PATH}", argv[ffmpeg + 1]);
+    try std.testing.expectEqualStrings("/media/$HOME/90%%/%(title).150B [%(id).45B].%(ext)s", env.get("ALLONSY_YTDLP_OUTPUT_TEMPLATE").?);
+    try std.testing.expectEqualStrings("/state/80%%/$PATH/results.jsonl", env.get("ALLONSY_YTDLP_RESULTS_TEMPLATE").?);
+    try std.testing.expectEqualStrings("/state/$PATH/downloads.txt", env.get("ALLONSY_YTDLP_ARCHIVE_PATH").?);
+    try std.testing.expectEqualStrings("/$HOME/ffmpeg", env.get("ALLONSY_YTDLP_FFMPEG_PATH").?);
+}
+
+fn indexOfArg(args: []const []const u8, expected: []const u8) ?usize {
+    for (args, 0..) |arg, index| {
+        if (std.mem.eql(u8, arg, expected)) return index;
+    }
+    return null;
+}
+
+test "capture drains both child streams and retains its exit status" {
+    const allocator = std.testing.allocator;
+    var log = std.Io.Writer.Allocating.init(allocator);
+    defer log.deinit();
+    var stdout = std.Io.Writer.Allocating.init(allocator);
+    defer stdout.deinit();
+    var child = std.process.Child.init(&.{ "/bin/sh", "-c", "printf out; printf err >&2; exit 7" }, allocator);
+    const status = try runCaptured(&child, &stdout.writer, .{ .log = &log.writer, .results_path = "unused" });
+    try std.testing.expectEqual(@as(u8, 7), status.Exited);
+    try std.testing.expect(std.mem.indexOf(u8, log.written(), "out") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log.written(), "err") != null);
+    try std.testing.expectEqualStrings(log.written(), stdout.written());
+}
+
+test "child environment keeps proxy and locale settings and drops unrelated variables" {
+    var env = std.process.EnvMap.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HTTPS_PROXY", "http://example.test:3128");
+    try env.put("LC_ALL", "C");
+    try env.put("PYTHONPATH", "/unrelated");
+    try env.put("ALLONSY_YTDLP_OUTPUT_TEMPLATE", "/unrelated");
+
+    var filtered = try childEnvironment(std.testing.allocator, &env);
+    defer filtered.deinit();
+    try std.testing.expectEqualStrings("http://example.test:3128", filtered.get("HTTPS_PROXY").?);
+    try std.testing.expectEqualStrings("C", filtered.get("LC_ALL").?);
+    try std.testing.expect(filtered.get("PYTHONPATH") == null);
+    try std.testing.expect(filtered.get("ALLONSY_YTDLP_OUTPUT_TEMPLATE") == null);
+    try std.testing.expect(filtered.get("HOME") == null);
+}

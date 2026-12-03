@@ -1,0 +1,580 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const cli = @import("cli.zig");
+const download = @import("download.zig");
+const paths = @import("paths.zig");
+const state = @import("state.zig");
+
+const Allocator = std.mem.Allocator;
+const fs = std.fs;
+const eq = std.mem.eql;
+
+pub const App = struct {
+    allocator: Allocator,
+    env: *const std.process.EnvMap,
+    home: []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    store: state.Store,
+
+    pub fn init(allocator: Allocator, env: *const std.process.EnvMap, home: []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !App {
+        return .{
+            .allocator = allocator,
+            .env = env,
+            .home = home,
+            .stdout = stdout,
+            .stderr = stderr,
+            .store = try state.Store.open(allocator, env, home),
+        };
+    }
+
+    pub fn downloadNow(self: App, request: cli.DownloadRequest) !u8 {
+        const runner = try self.runnerLock();
+        defer runner.close();
+        const id = try self.enqueue(request);
+        return self.runJobs(runner, &.{id});
+    }
+
+    fn enqueue(self: App, request: cli.DownloadRequest) !u64 {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        const options = try self.jobOptions(data, request.profile, request.options);
+        const id = try self.addJob(&data, request.sources, options);
+        try self.store.save(data);
+        try self.stdout.print("Queued #{d}\n", .{id});
+        return id;
+    }
+
+    fn jobOptions(self: App, data: state.State, name: ?[]const u8, options: download.Options) !download.Options {
+        var merged = options;
+        if (name) |profile_name| {
+            const index = indexOfName(state.Profile, data.profiles.items, profile_name) orelse
+                return self.report("Profile '{s}' does not exist", .{profile_name});
+            merged = mergeOptions(data.profiles.items[index].options, options);
+        }
+        merged.output_dir = try paths.destination(self.allocator, self.home, merged.output_dir);
+        return merged;
+    }
+
+    fn addJob(self: App, data: *state.State, sources: []const []const u8, options: download.Options) !u64 {
+        const id = try data.allocateId();
+        try data.jobs.append(self.allocator, .{ .id = id, .sources = sources, .options = options });
+        return id;
+    }
+
+    pub fn queue(self: App, command: cli.QueueAction) !u8 {
+        switch (command) {
+            .add => |request| {
+                _ = try self.enqueue(request);
+                return 0;
+            },
+            .run => |id| return self.runQueue(id),
+            .log => |id| {
+                const filename = try self.jobPath(self.allocator, id, "log");
+                const file = fs.openFileAbsolute(filename, .{}) catch |err| switch (err) {
+                    error.FileNotFound => return self.report("No log for job #{d}", .{id}),
+                    else => return err,
+                };
+                defer file.close();
+                var buffer: [8192]u8 = undefined;
+                var reader = file.readerStreaming(&buffer);
+                _ = try reader.interface.streamRemaining(self.stdout);
+                return 0;
+            },
+            else => {},
+        }
+
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        switch (command) {
+            .list => for (data.jobs.items) |job| {
+                try self.stdout.print("{d}\t{s}", .{ job.id, @tagName(job.status) });
+                if (job.exit_code) |status| try self.stdout.print(" ({d})", .{status});
+                for (job.sources) |source| try self.stdout.print("\t{s}", .{source});
+                try self.stdout.writeByte('\n');
+            },
+            .retry, .remove => |id| {
+                const index = indexOfId(state.Job, data.jobs.items, id) orelse
+                    return self.report("Job #{d} does not exist", .{id});
+                const job = &data.jobs.items[index];
+                if (job.status == .running) {
+                    const runner = try self.runnerLock();
+                    defer runner.close();
+                    const results = try self.jobPath(self.allocator, id, "jsonl");
+                    try recordResults(self.allocator, &data, id, results);
+                    job.status = .failed;
+                }
+                if (command == .retry) {
+                    if (job.status != .failed) return self.report("Job #{d} is {s}", .{ id, @tagName(job.status) });
+                    job.status = .queued;
+                    job.exit_code = null;
+                } else {
+                    _ = data.jobs.orderedRemove(index);
+                }
+                try self.store.save(data);
+                if (command == .remove) {
+                    try self.removeJobFile(try self.jobPath(self.allocator, id, "jsonl"));
+                    try self.removeJobFile(try self.jobPath(self.allocator, id, "log"));
+                }
+            },
+            else => unreachable,
+        }
+        return 0;
+    }
+
+    pub fn runQueue(self: App, id: ?u64) !u8 {
+        const runner = try self.runnerLock();
+        defer runner.close();
+        if (id) |selected| return self.runJobs(runner, &.{selected});
+        return self.runJobs(runner, null);
+    }
+
+    fn runJobs(self: App, runner: fs.File, requested: ?[]const u64) !u8 {
+        const ids = try self.pendingJobs(requested);
+        if (ids.len == 0) return 0;
+
+        const tools = try download.findPrograms(self.allocator, self.env, self.home, self.stderr);
+        // Keep the worker lock in yt-dlp if Allonsy is killed before the child exits.
+        _ = try std.posix.fcntl(runner.handle, std.posix.F.SETFD, 0);
+        var exit_code: u8 = 0;
+        for (ids) |id| {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            const allocator = arena.allocator();
+            const job = (try self.startJob(allocator, id)) orelse continue;
+            const results_path = try self.jobPath(allocator, id, "jsonl");
+            const status = self.executeJob(allocator, tools, job, results_path) catch |err| blk: {
+                try self.stderr.print("Job #{d}: {s}\n", .{ id, @errorName(err) });
+                break :blk 1;
+            };
+            try self.finishJob(allocator, id, status, results_path);
+            if (status != 0 and exit_code == 0) exit_code = status;
+        }
+        return exit_code;
+    }
+
+    fn runnerLock(self: App) !fs.File {
+        return self.store.lockRunner() catch |err| switch (err) {
+            error.WouldBlock => self.report("A queue worker is already running", .{}),
+            else => err,
+        };
+    }
+
+    fn pendingJobs(self: App, requested: ?[]const u64) ![]const u64 {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        var recovered = false;
+        for (data.jobs.items) |*job| {
+            if (job.status != .running) continue;
+            const results = try self.jobPath(self.allocator, job.id, "jsonl");
+            try recordResults(self.allocator, &data, job.id, results);
+            job.status = .failed;
+            recovered = true;
+        }
+        if (recovered) try self.store.save(data);
+
+        if (requested) |ids| {
+            for (ids) |id| {
+                const index = indexOfId(state.Job, data.jobs.items, id) orelse
+                    return self.report("Job #{d} does not exist", .{id});
+                const job = data.jobs.items[index];
+                if (job.status != .queued) return self.report("Job #{d} is {s}", .{ id, @tagName(job.status) });
+            }
+            return ids;
+        }
+        var ids: std.ArrayList(u64) = .empty;
+        for (data.jobs.items) |job| {
+            if (job.status == .queued) try ids.append(self.allocator, job.id);
+        }
+        return ids.items;
+    }
+
+    fn startJob(self: App, allocator: Allocator, id: u64) !?state.Job {
+        const guard = try self.store.lock();
+        defer guard.close();
+        const data = try self.store.load(allocator);
+        const index = indexOfId(state.Job, data.jobs.items, id) orelse return null;
+        const job = &data.jobs.items[index];
+        if (job.status != .queued) return null;
+        job.status = .running;
+        try self.store.save(data);
+        return job.*;
+    }
+
+    fn executeJob(self: App, allocator: Allocator, tools: download.Programs, job: state.Job, results_path: []const u8) !u8 {
+        const filename = try self.jobPath(allocator, job.id, "log");
+        const log_file = try fs.createFileAbsolute(filename, .{ .truncate = false, .mode = 0o600 });
+        defer log_file.close();
+        try log_file.seekFromEnd(0);
+        var log = log_file.writerStreaming(&.{});
+        try log.interface.print("\nJob #{d}\n", .{job.id});
+
+        return self.downloadJob(allocator, tools, job, results_path, &log.interface) catch |err| {
+            try log.interface.print("allonsy: {s}\n", .{@errorName(err)});
+            return err;
+        };
+    }
+
+    fn downloadJob(self: App, allocator: Allocator, tools: download.Programs, job: state.Job, results_path: []const u8, log: *std.Io.Writer) !u8 {
+        const output = try paths.destination(allocator, self.home, job.options.output_dir);
+        if (!eq(u8, output, "/")) try fs.cwd().makePath(output);
+        return download.run(allocator, self.env, tools, output, job.sources, job.options, self.stdout, .{
+            .log = log,
+            .results_path = results_path,
+            .stderr = self.stderr,
+        });
+    }
+
+    fn finishJob(self: App, allocator: Allocator, id: u64, status: u8, results_path: []const u8) !void {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(allocator);
+        const index = indexOfId(state.Job, data.jobs.items, id) orelse return error.JobNotFound;
+        const job = &data.jobs.items[index];
+        job.exit_code = status;
+        job.status = if (status == 0) .complete else .failed;
+        try recordResults(allocator, &data, id, results_path);
+        try self.store.save(data);
+        try self.removeJobFile(results_path);
+    }
+
+    fn removeJobFile(self: App, filename: []const u8) !void {
+        fs.deleteFileAbsolute(filename) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => try self.stderr.print("Could not remove {s}: {s}\n", .{ filename, @errorName(err) }),
+        };
+    }
+
+    fn jobPath(self: App, allocator: Allocator, id: u64, extension: []const u8) ![]const u8 {
+        const name = try std.fmt.allocPrint(allocator, "job-{d}.{s}", .{ id, extension });
+        return fs.path.join(allocator, &.{ self.store.path, name });
+    }
+
+    pub fn profile(self: App, command: cli.ProfileAction) !u8 {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        switch (command) {
+            .list => for (data.profiles.items) |item| try self.stdout.print("{s}\n", .{item.name}),
+            .show => |name| {
+                const index = indexOfName(state.Profile, data.profiles.items, name) orelse
+                    return self.report("Profile '{s}' does not exist", .{name});
+                try self.stdout.print("{f}\n", .{std.json.fmt(data.profiles.items[index].options, .{ .whitespace = .indent_2, .emit_null_optional_fields = false })});
+            },
+            .set => |request| {
+                var options = request.options;
+                if (options.output_dir) |dir| options.output_dir = try paths.absolute(self.allocator, self.home, dir);
+                const item: state.Profile = .{ .name = request.name, .options = options };
+                if (indexOfName(state.Profile, data.profiles.items, item.name)) |index| {
+                    data.profiles.items[index] = item;
+                } else try data.profiles.append(self.allocator, item);
+                try self.store.save(data);
+            },
+            .remove => |name| {
+                const index = indexOfName(state.Profile, data.profiles.items, name) orelse
+                    return self.report("Profile '{s}' does not exist", .{name});
+                for (data.subscriptions.items) |entry| {
+                    if (eq(u8, entry.profile orelse continue, name)) {
+                        return self.report("Profile '{s}' is used by subscription '{s}'", .{ name, entry.name });
+                    }
+                }
+                _ = data.profiles.orderedRemove(index);
+                try self.store.save(data);
+            },
+        }
+        return 0;
+    }
+
+    pub fn subscription(self: App, command: cli.SubscriptionAction) !u8 {
+        if (command == .run) {
+            const runner = try self.runnerLock();
+            defer runner.close();
+            const ids = try self.scheduleSubscriptions(command.run);
+            return self.runJobs(runner, ids);
+        }
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        switch (command) {
+            .list => for (data.subscriptions.items) |item| {
+                try self.stdout.print("{s}\tevery {d}h\t{s}\n", .{ item.name, item.every_hours, item.source });
+            },
+            .add => |request| {
+                if (indexOfName(state.Subscription, data.subscriptions.items, request.name) != null) {
+                    return self.report("Subscription '{s}' already exists", .{request.name});
+                }
+                if (request.profile) |name| {
+                    if (indexOfName(state.Profile, data.profiles.items, name) == null) {
+                        return self.report("Profile '{s}' does not exist", .{name});
+                    }
+                }
+                try data.subscriptions.append(self.allocator, .{
+                    .name = request.name,
+                    .source = request.url,
+                    .every_hours = request.every_hours,
+                    .profile = request.profile,
+                });
+                try self.store.save(data);
+            },
+            .remove => |name| {
+                const index = indexOfName(state.Subscription, data.subscriptions.items, name) orelse
+                    return self.report("Subscription '{s}' does not exist", .{name});
+                _ = data.subscriptions.orderedRemove(index);
+                try self.store.save(data);
+            },
+            .run => unreachable,
+        }
+        return 0;
+    }
+
+    fn scheduleSubscriptions(self: App, name: ?[]const u8) ![]const u64 {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        if (name) |selected| {
+            if (indexOfName(state.Subscription, data.subscriptions.items, selected) == null) {
+                return self.report("Subscription '{s}' does not exist", .{selected});
+            }
+        }
+        const now = std.time.timestamp();
+        var ids: std.ArrayList(u64) = .empty;
+        var changed = false;
+        for (data.subscriptions.items) |*entry| {
+            if (name) |selected| {
+                if (!eq(u8, entry.name, selected)) continue;
+            }
+
+            const archive = try self.subscriptionArchive(entry.*);
+            const previous = findSubscriptionJob(data.jobs.items, archive);
+            if (previous) |job| {
+                if (job.status == .queued) {
+                    try ids.append(self.allocator, job.id);
+                    continue;
+                }
+            }
+            if (name == null and entry.next_due > now) continue;
+
+            const id = if (previous) |job| blk: {
+                if (job.status == .complete) break :blk try self.addSubscriptionJob(&data, entry.*, archive);
+                job.status = .queued;
+                job.exit_code = null;
+                break :blk job.id;
+            } else try self.addSubscriptionJob(&data, entry.*, archive);
+            try ids.append(self.allocator, id);
+            entry.next_due = now + @as(i64, entry.every_hours) * std.time.s_per_hour;
+            changed = true;
+        }
+        if (changed) try self.store.save(data);
+        for (ids.items) |id| try self.stdout.print("Subscription job #{d}\n", .{id});
+        return ids.items;
+    }
+
+    fn addSubscriptionJob(self: App, data: *state.State, entry: state.Subscription, archive: []const u8) !u64 {
+        var options = try self.jobOptions(data.*, entry.profile, .{ .playlist = true });
+        options.archive = archive;
+        const sources = try self.allocator.dupe([]const u8, &.{entry.source});
+        return self.addJob(data, sources, options);
+    }
+
+    fn subscriptionArchive(self: App, entry: state.Subscription) ![]const u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(entry.name);
+        hash.update(&.{0});
+        hash.update(entry.source);
+        const filename = try std.fmt.allocPrint(self.allocator, "archive-{s}.txt", .{std.fmt.bytesToHex(hash.finalResult(), .lower)});
+        return fs.path.join(self.allocator, &.{ self.store.path, filename });
+    }
+
+    pub fn library(self: App, command: cli.LibraryAction) !u8 {
+        switch (command) {
+            .list => |query| {
+                const guard = try self.store.lock();
+                defer guard.close();
+                const data = try self.store.load(self.allocator);
+                for (data.media.items) |item| {
+                    if (query) |term| {
+                        if (std.ascii.indexOfIgnoreCase(item.path, term) == null) continue;
+                    }
+                    try self.stdout.print("{d}\t{s}\n", .{ item.id, item.path });
+                }
+                return 0;
+            },
+            .open, .reveal => |id| {
+                const item = try self.mediaItem(id, false);
+                if (builtin.os.tag == .macos) {
+                    const args: []const []const u8 = if (command == .reveal)
+                        &.{ "/usr/bin/open", "-R", item.path }
+                    else
+                        &.{ "/usr/bin/open", item.path };
+                    return runProcess(self.allocator, self.env, args);
+                }
+                const target = if (command == .reveal) fs.path.dirname(item.path) orelse "/" else item.path;
+                return runProcess(self.allocator, self.env, &.{ "xdg-open", target });
+            },
+            .forget => |id| _ = try self.mediaItem(id, true),
+            .convert => |request| {
+                const item = try self.mediaItem(request.id, false);
+                const output = try paths.absolute(self.allocator, self.home, request.output);
+                const ffmpeg = try download.findFfmpeg(self.allocator, self.env, self.stderr);
+                return runProcess(self.allocator, self.env, &.{ ffmpeg, "-nostdin", "-n", "-i", item.path, output });
+            },
+        }
+        return 0;
+    }
+
+    fn mediaItem(self: App, id: u64, forget: bool) !state.Media {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        const index = indexOfId(state.Media, data.media.items, id) orelse
+            return self.report("Library item #{d} does not exist", .{id});
+        const item = data.media.items[index];
+        if (forget) {
+            _ = data.media.orderedRemove(index);
+            try self.store.save(data);
+        }
+        return item;
+    }
+
+    fn report(self: App, comptime fmt: []const u8, args: anytype) error{ Reported, WriteFailed } {
+        self.stderr.print("allonsy: " ++ fmt ++ "\n", args) catch return error.WriteFailed;
+        return error.Reported;
+    }
+};
+
+fn recordResults(allocator: Allocator, data: *state.State, id: u64, results_path: []const u8) !void {
+    const file = fs.openFileAbsolute(results_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer file.close();
+    // A path byte can expand to six bytes when JSON-escaped.
+    var buffer: [6 * fs.max_path_bytes + 4]u8 = undefined;
+    var reader = file.readerStreaming(&buffer);
+    var known: std.StringHashMapUnmanaged(void) = .empty;
+    defer known.deinit(allocator);
+    for (data.media.items) |media| try known.put(allocator, media.path, {});
+    while (try reader.interface.takeDelimiter('\n')) |line| {
+        const item = std.json.parseFromSliceLeaky([]const u8, allocator, line, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        if (!fs.path.isAbsolute(item) or known.contains(item)) continue;
+        const stat = fs.cwd().statFile(item) catch continue;
+        if (stat.kind != .file) continue;
+        const media_id = try data.allocateId();
+        try data.media.append(allocator, .{ .id = media_id, .path = item, .job_id = id });
+        try known.put(allocator, item, {});
+    }
+}
+
+fn indexOfId(comptime T: type, entries: []const T, id: u64) ?usize {
+    for (entries, 0..) |entry, i| if (entry.id == id) return i;
+    return null;
+}
+
+fn indexOfName(comptime T: type, entries: []const T, name: []const u8) ?usize {
+    for (entries, 0..) |entry, i| if (eq(u8, entry.name, name)) return i;
+    return null;
+}
+
+fn findSubscriptionJob(jobs: []state.Job, archive: []const u8) ?*state.Job {
+    var i = jobs.len;
+    while (i > 0) {
+        i -= 1;
+        const job = &jobs[i];
+        if (eq(u8, job.options.archive orelse continue, archive)) return job;
+    }
+    return null;
+}
+
+fn mergeOptions(base: download.Options, overrides: download.Options) download.Options {
+    return .{
+        .output_dir = overrides.output_dir orelse base.output_dir,
+        .format = overrides.format orelse base.format,
+        .container = overrides.container orelse base.container,
+        .audio_format = overrides.audio_format orelse base.audio_format,
+        .playlist = overrides.playlist or base.playlist,
+        .playlist_items = overrides.playlist_items orelse base.playlist_items,
+        .subtitle_languages = overrides.subtitle_languages orelse base.subtitle_languages,
+        .auto_subs = overrides.auto_subs or base.auto_subs,
+        .thumbnail = overrides.thumbnail or base.thumbnail,
+        .info_json = overrides.info_json or base.info_json,
+        .section = overrides.section orelse base.section,
+        .rate_limit = overrides.rate_limit orelse base.rate_limit,
+    };
+}
+
+pub fn runProcess(allocator: Allocator, env: *const std.process.EnvMap, args: []const []const u8) !u8 {
+    var child = std.process.Child.init(args, allocator);
+    child.env_map = env;
+    return switch (try child.spawnAndWait()) {
+        .Exited => |status| status,
+        .Signal => |signal| @intCast(@min(128 + signal, 255)),
+        else => 1,
+    };
+}
+
+test "partial failure records playable results and retry keeps one library entry" {
+    var fixture = std.testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const home = try fixture.dir.realpathAlloc(allocator, ".");
+    var env = std.process.EnvMap.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("XDG_STATE_HOME", home);
+    var stdout: std.Io.Writer.Allocating = .init(allocator);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(allocator);
+    defer stderr.deinit();
+    var app = try App.init(allocator, &env, home, &stdout.writer, &stderr.writer);
+    defer app.store.close();
+
+    const stub = try fixture.dir.createFile("yt-dlp", .{ .mode = 0o700 });
+    try stub.writeAll(
+        \\#!/bin/sh
+        \\while [ "$#" -gt 2 ] && [ "$1" != --print-to-file ]; do shift; done
+        \\[ "$1" = --print-to-file ] || exit 90
+        \\results=$3
+        \\while [ "$#" -gt 1 ] && [ "$1" != -- ]; do shift; done
+        \\[ "$2" = https://youtu.be/hHAziowW_Vg ] || exit 91
+        \\media="$HOME/Movies/Fake clip.mkv"
+        \\printf 'fixture' > "$media" || exit 92
+        \\printf '"%s"\n' "$media" >> "$results" || exit 93
+        \\printf 'fixture failure\n' >&2
+        \\exit 7
+        \\
+    );
+    stub.close();
+    const tools: download.Programs = .{
+        .yt_dlp = try fs.path.join(allocator, &.{ home, "yt-dlp" }),
+        .ffmpeg = "/unused/ffmpeg",
+        .deno = "/unused/deno",
+    };
+
+    const id = try app.enqueue(.{ .sources = &.{"hHAziowW_Vg"}, .options = .{}, .profile = null });
+    const results = try app.jobPath(allocator, id, "jsonl");
+    for (0..2) |attempt| {
+        if (attempt > 0) try std.testing.expectEqual(@as(u8, 0), try app.queue(.{ .retry = id }));
+        const job = (try app.startJob(allocator, id)).?;
+        const status = try app.executeJob(allocator, tools, job, results);
+        try std.testing.expectEqual(@as(u8, 7), status);
+        try app.finishJob(allocator, id, status, results);
+
+        const guard = try app.store.lock();
+        defer guard.close();
+        const data = try app.store.load(allocator);
+        try std.testing.expectEqual(state.Status.failed, data.jobs.items[0].status);
+        try std.testing.expectEqual(@as(?u8, 7), data.jobs.items[0].exit_code);
+        try std.testing.expectEqual(@as(usize, 1), data.media.items.len);
+        try std.testing.expectEqual(id, data.media.items[0].job_id);
+        try std.testing.expectEqualStrings("Fake clip.mkv", fs.path.basename(data.media.items[0].path));
+    }
+    try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "fixture failure") != null);
+}

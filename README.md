@@ -2,10 +2,9 @@
 
 > Maximum quality through the time vortex.
 
-Allonsy is a small, independent macOS command that downloads the best video
-stream and the best audio stream exposed by a supported site, then losslessly
-muxes them into an MKV file. It is a deterministic wrapper around
-[`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and FFmpeg.
+Allonsy is a command-line video downloader written in Zig, with a persistent
+queue, profiles, subscriptions, and a local library. It uses FFmpeg and
+[`yt-dlp`](https://github.com/yt-dlp/yt-dlp).
 
 Allonsy is not affiliated with or endorsed by YouTube, Google, the BBC,
 Doctor Who, `yt-dlp`, or FFmpeg. The name is a playful use of the ordinary
@@ -20,11 +19,11 @@ Files are saved to `~/Movies` by default.
 
 ## Why this exists
 
-YouTube usually serves its highest-quality video and audio separately. Allonsy
-always requests `bestvideo+bestaudio/best` and lets FFmpeg combine the original
-streams without re-encoding them. MKV is used because it can safely contain
-combinations such as VP9 video plus Opus audio without forcing a lower-quality
-codec or a lossy conversion.
+YouTube usually serves its highest-quality video and audio separately. By
+default, Allonsy requests `bestvideo+bestaudio/best` and lets FFmpeg combine the
+original streams without re-encoding them. MKV can hold combinations such as
+VP9 video and Opus audio without forcing a lower-quality codec or a lossy
+conversion.
 
 If a site does not expose separate video-only and audio-only streams, Allonsy
 falls back to that site's best combined stream and still remuxes without
@@ -41,8 +40,8 @@ Allonsy also:
 
 ## Requirements
 
-- macOS on Apple Silicon or Intel
-- [Homebrew](https://brew.sh)
+- macOS on Apple Silicon or Intel, or a Linux source build
+- [Homebrew](https://brew.sh) for the macOS installer
 - a terminal
 - enough disk space for the original streams (4K files can exceed 1 GB)
 
@@ -62,13 +61,18 @@ cd allonsy
 ./install.sh
 ```
 
+The installer verifies the Zig 0.15.2 release archive, builds Allonsy, and
+installs the executable in `~/.local/bin`.
+
 When `~/.local/bin` is not already on `PATH`, the installer adds the required
 export line to `.zprofile` or `.bash_profile` and reports that change.
 
-Open a new terminal after installation and verify it:
+Open a new terminal after installation and check the executable and its
+dependencies.
 
 ```shell
 allonsy --version
+allonsy doctor
 ```
 
 ## Install with an LLM
@@ -91,7 +95,8 @@ agent will follow.
 
 ## Usage
 
-Download one or more individual videos:
+Download one or more individual videos. `allonsy SOURCE` and `allonsy download
+SOURCE` both add a job to the queue and start it immediately.
 
 ```shell
 allonsy hHAziowW_Vg
@@ -103,17 +108,64 @@ A bare 11-character YouTube video ID or clean `youtu.be/VIDEO_ID` URL needs no
 quotes. Shared URLs containing `?`, `&`, or other shell metacharacters must
 still be quoted because zsh interprets them before Allonsy starts. The tracking
 query is unnecessary, so copying only the video ID is the simplest option.
-For the rare valid video ID beginning with `-`, separate it from Allonsy's
-options: `allonsy -- -ABCDEFGHIJ`.
+For a video ID beginning with `-`, use `allonsy -- -ABCDEFGHIJ`.
 
-Choose another destination:
+Choose another destination, inspect formats, or download a section.
 
 ```shell
-allonsy --output-dir "$HOME/Desktop/Media" 'https://youtu.be/VIDEO_ID'
+allonsy --output-dir "$HOME/Desktop/Media" hHAziowW_Vg
+allonsy formats hHAziowW_Vg
+allonsy download --section 00:20-00:40 hHAziowW_Vg
 ```
 
-Allonsy intentionally does not download entire playlists when given a playlist
-URL. Pass the individual video URLs you want.
+Use `allonsy playlist URL` to inspect playlist entries as JSON lines. Enable
+playlist downloads with `allonsy download --playlist URL` or choose specific
+entries with `allonsy download --playlist-items 1,3 URL`.
+
+`allonsy download --help` lists format selectors, container and audio-only
+output, subtitle languages, thumbnails, metadata JSON, and rate limits.
+
+### Queue and library
+
+```shell
+allonsy queue add hHAziowW_Vg
+allonsy queue list
+allonsy queue run
+allonsy library list
+```
+
+`queue add` stages a job for later. `queue run` processes queued jobs serially
+in the foreground, or accepts a job ID to run a single job. Use `queue log ID`
+to inspect a failed job. After a failure or Ctrl-C, use `queue retry ID` and
+`queue run ID` to resume available partial downloads. You can use `queue add`
+while another worker is running. `queue remove ID` removes the job and its log.
+
+`library list` accepts an optional search term. Use its item IDs with `library
+open ID`, `library reveal ID`, or `library convert ID OUTPUT`. `library forget
+ID` removes an entry and keeps its media file.
+
+### Profiles and subscriptions
+
+```shell
+allonsy profile set audio --audio opus -o "$HOME/Music/Downloads"
+allonsy download --profile audio hHAziowW_Vg
+allonsy subscription add channel 'https://www.youtube.com/@CHANNEL/videos' --every 24 --profile audio
+allonsy subscription run
+```
+
+`subscription run` checks due sources and uses a per-subscription archive to
+skip media already downloaded. Pass a subscription name to check it immediately.
+Failed jobs are retried at the next scheduled check for that subscription.
+To check periodically, call the command from your system scheduler. For example,
+add this line with `crontab -e`.
+
+```cron
+15 * * * * "$HOME/.local/bin/allonsy" subscription run
+```
+
+Allonsy stores the queue, library index, profiles, subscription archives, and
+job logs in `$XDG_STATE_HOME/allonsy` or `~/.local/state/allonsy`. Set the same
+`XDG_STATE_HOME` in the scheduler if you use a custom state directory.
 
 ## Update
 
@@ -123,23 +175,49 @@ git pull --ff-only
 ./install.sh
 ```
 
-The installer also upgrades `yt-dlp` when it is already installed.
+The installer replaces the v1 Python command with the v2 Zig binary at the
+same path and upgrades `yt-dlp`. Your existing media files stay in place.
 
 ## Dependency and supply-chain model
 
-Allonsy does not bundle `yt-dlp`, FFmpeg, Deno, Python, uv, or Homebrew. The
-installer fetches current releases from Homebrew and PyPI at installation time.
-uv also fetches a managed Python 3.13 runtime built by Astral's
-`python-build-standalone` project. Dependency patch versions are intentionally
-not pinned because video extractors require frequent compatibility and security
-updates. This improves freshness but means installs are not bit-for-bit
-reproducible and inherit the trust and availability of Homebrew, PyPI, uv,
-Astral's Python distributions, and their transitive dependencies.
+The installer checks the Zig archive against a pinned SHA-256 digest from the
+official release index. It installs current runtime dependencies from Homebrew
+and PyPI. uv fetches a managed Python 3.13 runtime for `yt-dlp` from Astral's
+`python-build-standalone` project. Current dependency releases keep extractors
+working as sites change. Installs depend on the trust and availability of those
+sources and their transitive dependencies.
 
-Review `install.sh` before running it. For a controlled environment, install
-audited dependency versions yourself and copy `bin/allonsy` into a directory on
-your `PATH` instead of running the installer. Allonsy expects Deno and FFmpeg in
-the standard Apple Silicon or Intel Homebrew binary directory.
+## Build and test from source
+
+With Zig 0.15.2 on your `PATH`, run the build and offline tests.
+
+```shell
+zig build -Doptimize=ReleaseSafe
+zig build test --summary all
+```
+
+The binary is at `zig-out/bin/allonsy`. For a manual installation, put FFmpeg,
+`ffprobe`, and a current `yt-dlp[default]` on `PATH`. Install Deno in
+`/opt/homebrew/bin` on Apple Silicon or `/usr/local/bin` on Intel Macs. On Linux,
+Allonsy can also find Deno on `PATH`.
+On Linux, `library open` and `library reveal` use `xdg-open`. Run
+`./zig-out/bin/allonsy doctor` to check the download dependencies.
+
+If Zig 0.15.2 reports undefined system symbols while running `zig build` on a
+newer macOS release, use the explicit deployment target used by the installer.
+
+```shell
+mkdir -p zig-out/bin
+zig build-exe src/main.zig -target native-macos.11.0 -lc -O ReleaseSafe \
+  -femit-bin=zig-out/bin/allonsy
+zig test -target native-macos.11.0 -lc src/main.zig
+bash tests/cli.sh "$PWD/zig-out/bin/allonsy"
+```
+
+## TODO for v3
+
+- Build a desktop GUI for downloads, the queue, the library, profiles, and
+  subscriptions.
 
 ## Playback
 
@@ -196,3 +274,5 @@ dependencies have their own licenses and terms.
 Focused issues and pull requests are welcome. This is a small personal project
 maintained on a best-effort basis; there is no guaranteed support or response
 time.
+
+Use Conventional Commit format for pull request titles.

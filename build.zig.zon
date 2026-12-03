@@ -1,0 +1,7 @@
+.{
+    .name = .allonsy,
+    .version = "2.0.0",
+    .fingerprint = 0x9f9e2f90b927c275,
+    .minimum_zig_version = "0.15.2",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "LICENSE" },
+}
