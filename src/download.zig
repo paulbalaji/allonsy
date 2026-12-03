@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const windows = @import("windows.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -21,7 +22,17 @@ pub const Options = struct {
     thumbnail: bool = false,
     info_json: bool = false,
     section: ?[]const u8 = null,
+    sections: []const []const u8 = &.{},
     rate_limit: ?[]const u8 = null,
+    filename: ?[]const u8 = null,
+    cookies_file: ?[]const u8 = null,
+    cookies_browser: ?[]const u8 = null,
+    headers: []const []const u8 = &.{},
+    extractor_args: ?[]const u8 = null,
+    postprocessor_args: ?[]const u8 = null,
+    before_download: ?[]const u8 = null,
+    after_download: ?[]const u8 = null,
+    on_failure: ?[]const u8 = null,
     archive: ?[]const u8 = null,
     inspection: enum { none, formats, playlist, details } = .none,
 };
@@ -31,6 +42,16 @@ pub const Capture = struct {
     results_path: []const u8,
     live: bool = true,
     stderr: ?*std.Io.Writer = null,
+    control: ?Control = null,
+    process_group_key: []const u8 = "",
+};
+
+pub const Interruption = enum { pause, cancel };
+
+pub const Control = struct {
+    context: *const anyopaque,
+    read: *const fn (*const anyopaque) anyerror!?Interruption,
+    applied: *?Interruption,
 };
 
 pub fn findPrograms(
@@ -39,7 +60,7 @@ pub fn findPrograms(
     home: []const u8,
     stderr: *std.Io.Writer,
 ) !Programs {
-    const installed_yt_dlp = try std.fs.path.join(allocator, &.{ home, ".local", "bin", "yt-dlp" });
+    const installed_yt_dlp = try std.fs.path.join(allocator, &.{ home, ".local", "bin", if (builtin.os.tag == .windows) "yt-dlp.exe" else "yt-dlp" });
     const path = searchPath(env);
     return .{
         .yt_dlp = try requireProgram(allocator, "yt-dlp", &.{installed_yt_dlp}, path, stderr),
@@ -47,7 +68,7 @@ pub fn findPrograms(
         .deno = try requireProgram(allocator, "deno", &.{
             "/opt/homebrew/bin/deno",
             "/usr/local/bin/deno",
-        }, if (builtin.os.tag == .linux) path else null, stderr),
+        }, if (builtin.os.tag == .macos) null else path, stderr),
     };
 }
 
@@ -59,7 +80,7 @@ pub fn findFfmpeg(allocator: Allocator, env: *const std.process.EnvMap, stderr: 
 }
 
 fn searchPath(env: *const std.process.EnvMap) []const u8 {
-    return env.get("PATH") orelse "/bin:/usr/bin";
+    return env.get("PATH") orelse if (builtin.os.tag == .windows) "" else "/bin:/usr/bin";
 }
 
 fn requireProgram(
@@ -90,12 +111,15 @@ fn findExecutable(
 
     const path = search_path orelse return null;
     if (path.len == 0) return null;
-    var entries = std.mem.splitScalar(u8, path, ':');
+    const executable_name = if (builtin.os.tag == .windows) try std.mem.concat(allocator, u8, &.{ name, ".exe" }) else name;
+    defer if (builtin.os.tag == .windows) allocator.free(executable_name);
+    var entries = std.mem.splitScalar(u8, path, std.fs.path.delimiter);
     while (entries.next()) |entry| {
         // An empty component denotes the working directory. Include the slash
         // so the child starts the selected executable without another PATH lookup.
         const directory = if (entry.len == 0) "." else entry;
-        const candidate = try std.fs.path.join(allocator, &.{ directory, name });
+        if (builtin.os.tag == .windows and !std.fs.path.isAbsolute(directory)) continue;
+        const candidate = try std.fs.path.join(allocator, &.{ directory, executable_name });
         if (isExecutable(candidate)) return candidate;
         allocator.free(candidate);
     }
@@ -105,15 +129,21 @@ fn findExecutable(
 fn isExecutable(path: []const u8) bool {
     const stat = std.fs.cwd().statFile(path) catch return false;
     if (stat.kind != .file) return false;
+    if (builtin.os.tag == .windows) return true;
     std.posix.access(path, std.posix.X_OK) catch return false;
     return true;
 }
 
-fn normalizeSource(allocator: Allocator, source: []const u8) ![]const u8 {
-    if (source.len != 11) return source;
+pub fn isVideoId(source: []const u8) bool {
+    if (source.len != 11) return false;
     for (source) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return source;
+        if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return false;
     }
+    return true;
+}
+
+fn normalizeSource(allocator: Allocator, source: []const u8) ![]const u8 {
+    if (!isVideoId(source)) return source;
     return std.mem.concat(allocator, u8, &.{ "https://youtu.be/", source });
 }
 
@@ -126,6 +156,7 @@ fn commandArgs(
     results_path: ?[]const u8,
     child_env: *std.process.EnvMap,
 ) ![]const []const u8 {
+    try validateOptions(options);
     const deno = try std.mem.concat(allocator, u8, &.{ "deno:", programs.deno });
     var argv: std.ArrayList([]const u8) = .empty;
     const playlist = options.playlist or options.playlist_items != null or options.inspection == .playlist;
@@ -145,6 +176,10 @@ fn commandArgs(
     if (options.playlist_items orelse default_items) |items| {
         try argv.appendSlice(allocator, &.{ "--playlist-items", items });
     }
+    if (options.cookies_file) |file| try argv.appendSlice(allocator, &.{ "--cookies", try expandedArg(child_env, "ALLONSY_YTDLP_COOKIES_PATH", file) });
+    if (options.cookies_browser) |browser| try argv.appendSlice(allocator, &.{ "--cookies-from-browser", browser });
+    for (options.headers) |header| try argv.appendSlice(allocator, &.{ "--add-headers", header });
+    if (options.extractor_args) |arguments| try argv.appendSlice(allocator, &.{ "--extractor-args", arguments });
 
     switch (options.inspection) {
         .none => try appendDownloadArgs(allocator, &argv, output_dir, options, results_path, child_env),
@@ -173,11 +208,11 @@ fn appendDownloadArgs(
     const escaped_dir = try std.mem.replaceOwned(u8, allocator, output_dir, "%", "%%");
     defer allocator.free(escaped_dir);
     // Leave room for the ID, section, format-specific suffixes and .part.
-    const filename = if (options.section != null)
+    const default_filename = if (options.section != null or options.sections.len != 0)
         "%(title).110B [%(id).45B] [%(section_start)s-%(section_end)s].%(ext)s"
     else
         "%(title).150B [%(id).45B].%(ext)s";
-    const output = try std.fs.path.join(allocator, &.{ escaped_dir, filename });
+    const output = try std.fs.path.join(allocator, &.{ escaped_dir, options.filename orelse default_filename });
     const container = options.container orelse "mkv";
     const default_format = if (options.audio_format != null)
         "bestaudio/best"
@@ -209,7 +244,9 @@ fn appendDownloadArgs(
     if (options.thumbnail) try argv.append(allocator, "--write-thumbnail");
     if (options.info_json) try argv.append(allocator, "--write-info-json");
     if (options.section) |section| try argv.appendSlice(allocator, &.{ "--download-sections", section });
+    for (options.sections) |section| try argv.appendSlice(allocator, &.{ "--download-sections", section });
     if (options.rate_limit) |rate| try argv.appendSlice(allocator, &.{ "--limit-rate", rate });
+    if (options.postprocessor_args) |arguments| try argv.appendSlice(allocator, &.{ "--postprocessor-args", arguments });
     if (options.archive) |archive| {
         try argv.appendSlice(allocator, &.{ "--download-archive", try expandedArg(child_env, "ALLONSY_YTDLP_ARCHIVE_PATH", archive) });
     }
@@ -222,15 +259,33 @@ fn appendDownloadArgs(
     }
 }
 
+pub fn validateOptions(options: Options) !void {
+    if (options.filename) |filename| {
+        if (std.mem.indexOfAny(u8, filename, "/\\\x00\r\n") != null or
+            !std.mem.endsWith(u8, filename, ".%(ext)s")) return error.InvalidFilenameTemplate;
+        if (options.sections.len > 1 and std.mem.indexOf(u8, filename, "%(section_start)") == null and
+            std.mem.indexOf(u8, filename, "%(section_end)") == null) return error.MissingClipInTemplate;
+    }
+    if (options.cookies_file != null and options.cookies_browser != null) return error.MultipleCookieSources;
+    for (options.headers) |header| {
+        const name_end = std.mem.indexOfScalar(u8, header, ':') orelse return error.InvalidRequestHeader;
+        if (name_end == 0 or std.mem.indexOfAny(u8, header, "\x00\r\n") != null) return error.InvalidRequestHeader;
+        for (header[0..name_end]) |character| {
+            if (!std.ascii.isAlphanumeric(character) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", character) == null)
+                return error.InvalidRequestHeader;
+        }
+    }
+}
+
 fn expandedArg(child_env: *std.process.EnvMap, comptime name: []const u8, value: []const u8) ![]const u8 {
     // yt-dlp expands environment variables in paths. Expansion is single-pass,
     // so supplying a path as a value keeps literal dollar signs intact.
-    if (std.mem.indexOfScalar(u8, value, '$') == null) return value;
+    if (std.mem.indexOfAny(u8, value, if (builtin.os.tag == .windows) "$%" else "$") == null) return value;
     try child_env.put(name, value);
     return "${" ++ name ++ "}";
 }
 
-fn childEnvironment(allocator: Allocator, env: *const std.process.EnvMap) !std.process.EnvMap {
+fn childEnvironment(allocator: Allocator, env: *const std.process.EnvMap, browser_cookies: bool) !std.process.EnvMap {
     const allowed = [_][]const u8{
         "HOME",               "PATH",           "TMPDIR",     "TMP",
         "TEMP",               "LANG",           "LC_ALL",     "SSL_CERT_FILE",
@@ -243,13 +298,47 @@ fn childEnvironment(allocator: Allocator, env: *const std.process.EnvMap) !std.p
     for (allowed) |key| {
         if (env.get(key)) |value| try filtered.put(key, value);
     }
+    if (builtin.os.tag == .windows) {
+        for ([_][]const u8{ "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH" }) |key| {
+            if (env.get(key)) |value| try filtered.put(key, value);
+        }
+    }
+    if (builtin.os.tag == .linux and browser_cookies) {
+        const browser_context = [_][]const u8{
+            "XDG_CONFIG_HOME",          "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION",          "KDE_SESSION_VERSION",
+            "GNOME_DESKTOP_SESSION_ID", "XDG_RUNTIME_DIR",     "DBUS_SESSION_BUS_ADDRESS",
+        };
+        for (browser_context) |key| {
+            if (env.get(key)) |value| try filtered.put(key, value);
+        }
+    }
     return filtered;
 }
 
-pub fn inspectFormats(allocator: Allocator, env: *const std.process.EnvMap, programs: Programs, source: []const u8) !std.process.Child.RunResult {
-    var child_env = try childEnvironment(allocator, env);
+pub fn inspect(allocator: Allocator, env: *const std.process.EnvMap, programs: Programs, source: []const u8, options: Options) !std.process.Child.RunResult {
+    var child_env = try childEnvironment(allocator, env, options.cookies_browser != null);
     defer child_env.deinit();
-    const argv = try commandArgs(allocator, programs, "", &.{source}, .{ .inspection = .details }, null, &child_env);
+    const argv = try commandArgs(allocator, programs, "", &.{source}, options, null, &child_env);
+    if (builtin.os.tag == .windows) {
+        var child = std.process.Child.init(argv, allocator);
+        child.env_map = &child_env;
+        child.create_no_window = true;
+        child.stdin_behavior = .Ignore;
+        child.stdout_behavior = .Pipe;
+        child.stderr_behavior = .Pipe;
+        var stdout: std.ArrayList(u8) = .empty;
+        defer stdout.deinit(allocator);
+        var stderr: std.ArrayList(u8) = .empty;
+        defer stderr.deinit(allocator);
+        try child.spawn();
+        errdefer _ = child.kill() catch {};
+        try child.collectOutput(allocator, &stdout, &stderr, 16 * 1024 * 1024);
+        return .{
+            .term = try child.wait(),
+            .stdout = try stdout.toOwnedSlice(allocator),
+            .stderr = try stderr.toOwnedSlice(allocator),
+        };
+    }
     return std.process.Child.run(.{ .allocator = allocator, .argv = argv, .env_map = &child_env, .max_output_bytes = 16 * 1024 * 1024 });
 }
 
@@ -263,7 +352,7 @@ pub fn run(
     stdout: *std.Io.Writer,
     capture: ?Capture,
 ) !u8 {
-    var child_env = try childEnvironment(allocator, env);
+    var child_env = try childEnvironment(allocator, env, options.cookies_browser != null);
     defer child_env.deinit();
     const results_path = if (capture) |destination| destination.results_path else null;
     const argv = try commandArgs(allocator, programs, output_dir, sources, options, results_path, &child_env);
@@ -279,10 +368,25 @@ pub fn run(
 
     var child = std.process.Child.init(argv, allocator);
     child.env_map = &child_env;
+    if (builtin.os.tag == .windows) child.create_no_window = true;
     const term = if (capture) |destination|
         try runCaptured(&child, stdout, destination)
     else
         try child.spawnAndWait();
+    return exitCode(term);
+}
+
+pub fn runHook(allocator: Allocator, env: *const std.process.EnvMap, argv: []const []const u8, stdout: *std.Io.Writer, capture: Capture) !u8 {
+    var child_env = try childEnvironment(allocator, env, false);
+    defer child_env.deinit();
+    try child_env.put("ALLONSY_RESULTS", capture.results_path);
+    var child = std.process.Child.init(argv, allocator);
+    child.env_map = &child_env;
+    if (builtin.os.tag == .windows) child.create_no_window = true;
+    return exitCode(try runCaptured(&child, stdout, capture));
+}
+
+fn exitCode(term: std.process.Child.Term) u8 {
     return switch (term) {
         .Exited => |status| status,
         .Signal => |signal| @intCast(@min(255, 128 + signal)),
@@ -293,8 +397,26 @@ pub fn run(
 fn runCaptured(child: *std.process.Child, stdout: *std.Io.Writer, capture: Capture) !std.process.Child.Term {
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Pipe;
+    var process_job: if (builtin.os.tag == .windows) ?windows.ProcessJob else void = if (builtin.os.tag == .windows) null else {};
+    defer if (builtin.os.tag == .windows) {
+        if (process_job) |job| job.close();
+    };
+    if (capture.control != null) {
+        child.stdin_behavior = .Ignore;
+        if (builtin.os.tag == .windows) {
+            process_job = try windows.ProcessJob.init(child.allocator, capture.process_group_key);
+            child.start_suspended = true;
+        } else child.pgid = 0;
+    }
     try child.spawn();
-    errdefer _ = child.kill() catch {};
+    errdefer {
+        if (builtin.os.tag != .windows and capture.control != null) signalGroup(child.id, std.posix.SIG.KILL) catch {};
+        _ = child.kill() catch {};
+    }
+    try child.waitForSpawn();
+    if (builtin.os.tag == .windows) {
+        if (process_job) |job| try job.attachAndStart(child.*);
+    }
 
     const Streams = enum { stdout, stderr };
     var poller = std.Io.poll(child.allocator, Streams, .{
@@ -302,7 +424,71 @@ fn runCaptured(child: *std.process.Child, stdout: *std.Io.Writer, capture: Captu
         .stderr = child.stderr.?,
     });
     defer poller.deinit();
-    while (try poller.poll()) {
+    const interval = 250 * std.time.ns_per_ms;
+    var timer = try std.time.Timer.start();
+    var next_check: u64 = 0;
+    var kill_at: ?u64 = null;
+    var streams_open = true;
+    var reported_control_error = false;
+    while (true) {
+        if (capture.control) |control| {
+            const elapsed = timer.read();
+            if (control.applied.* == null and elapsed >= next_check) {
+                next_check = elapsed + interval;
+                const action = control.read(control.context) catch |err| blk: {
+                    if (!reported_control_error) {
+                        try capture.log.print("allonsy: could not check for queue controls: {s}\n", .{@errorName(err)});
+                        try capture.log.flush();
+                        reported_control_error = true;
+                    }
+                    break :blk null;
+                };
+                if (action) |requested| {
+                    if (builtin.os.tag == .windows) {
+                        try process_job.?.terminate();
+                    } else {
+                        try signalGroup(child.id, std.posix.SIG.INT);
+                        kill_at = elapsed + std.time.ns_per_s;
+                    }
+                    control.applied.* = requested;
+                }
+            }
+            if (builtin.os.tag != .windows) {
+                if (kill_at) |deadline| {
+                    if (elapsed >= deadline) {
+                        try signalGroup(child.id, std.posix.SIG.KILL);
+                        kill_at = null;
+                    }
+                }
+            }
+            if (!streams_open) {
+                // A child can close its pipes and continue running. Keep handling
+                // requests until it exits, and keep its ID reserved while stopping the group.
+                if (builtin.os.tag == .windows) {
+                    if (try windows.ProcessJob.exited(child.*)) {
+                        try process_job.?.terminate();
+                        return child.wait();
+                    }
+                } else if (kill_at == null) {
+                    const result = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+                    if (result.pid != 0) {
+                        child.stdout.?.close();
+                        child.stderr.?.close();
+                        return if (std.posix.W.IFEXITED(result.status))
+                            .{ .Exited = std.posix.W.EXITSTATUS(result.status) }
+                        else if (std.posix.W.IFSIGNALED(result.status))
+                            .{ .Signal = std.posix.W.TERMSIG(result.status) }
+                        else
+                            .{ .Unknown = result.status };
+                    }
+                }
+                std.Thread.sleep(interval);
+                continue;
+            }
+            streams_open = try poller.pollTimeout(interval);
+        } else {
+            streams_open = try poller.poll();
+        }
         for ([_]Streams{ .stdout, .stderr }) |stream| {
             const reader = poller.reader(stream);
             const bytes = reader.buffered();
@@ -315,8 +501,44 @@ fn runCaptured(child: *std.process.Child, stdout: *std.Io.Writer, capture: Captu
             reader.tossBuffered();
         }
         try capture.log.flush();
+        if (!streams_open and capture.control == null) return child.wait();
     }
-    return child.wait();
+}
+
+fn signalGroup(pid: std.posix.pid_t, signal: u8) !void {
+    std.posix.kill(-pid, signal) catch |err| switch (err) {
+        error.ProcessNotFound => {},
+        else => return err,
+    };
+}
+
+test "capture stops a silent downloader even when it closes both pipes" {
+    const Context = struct {
+        timer: *std.time.Timer,
+
+        fn read(opaque_context: *const anyopaque) !?Interruption {
+            const context: *const @This() = @ptrCast(@alignCast(opaque_context));
+            return if (context.timer.read() >= 100 * std.time.ns_per_ms) .pause else null;
+        }
+    };
+    for ([_][]const u8{
+        "trap '' INT; sleep 10 & wait",
+        "trap '' INT; exec 1>&- 2>&-; sleep 10 & wait",
+    }) |script| {
+        var timer = try std.time.Timer.start();
+        const context: Context = .{ .timer = &timer };
+        var applied: ?Interruption = null;
+        var sink: std.Io.Writer.Discarding = .init(&.{});
+        var child = std.process.Child.init(&.{ "/bin/sh", "-c", script }, std.testing.allocator);
+        const term = try runCaptured(&child, &sink.writer, .{
+            .log = &sink.writer,
+            .results_path = "unused",
+            .control = .{ .context = &context, .read = Context.read, .applied = &applied },
+        });
+        try std.testing.expectEqual(@as(?Interruption, .pause), applied);
+        try std.testing.expectEqual(std.process.Child.Term{ .Signal = std.posix.SIG.KILL }, term);
+        try std.testing.expect(timer.read() < 8 * std.time.ns_per_s);
+    }
 }
 
 test "executable lookup prefers an executable file and can disable PATH fallback" {
@@ -486,11 +708,32 @@ test "child environment keeps proxy and locale settings and drops unrelated vari
     try env.put("PYTHONPATH", "/unrelated");
     try env.put("ALLONSY_YTDLP_OUTPUT_TEMPLATE", "/unrelated");
 
-    var filtered = try childEnvironment(std.testing.allocator, &env);
+    var filtered = try childEnvironment(std.testing.allocator, &env, false);
     defer filtered.deinit();
     try std.testing.expectEqualStrings("http://example.test:3128", filtered.get("HTTPS_PROXY").?);
     try std.testing.expectEqualStrings("C", filtered.get("LC_ALL").?);
     try std.testing.expect(filtered.get("PYTHONPATH") == null);
     try std.testing.expect(filtered.get("ALLONSY_YTDLP_OUTPUT_TEMPLATE") == null);
     try std.testing.expect(filtered.get("HOME") == null);
+}
+
+test "browser session is passed only for an explicit browser cookie request on Linux" {
+    var env = std.process.EnvMap.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_CONFIG_HOME", "/fixture/config");
+    try env.put("DBUS_SESSION_BUS_ADDRESS", "unix:path=/fixture/bus");
+    try env.put("SSH_AUTH_SOCK", "/fixture/ssh");
+
+    var regular = try childEnvironment(std.testing.allocator, &env, false);
+    defer regular.deinit();
+    try std.testing.expect(regular.get("XDG_CONFIG_HOME") == null);
+    try std.testing.expect(regular.get("DBUS_SESSION_BUS_ADDRESS") == null);
+
+    var browser = try childEnvironment(std.testing.allocator, &env, true);
+    defer browser.deinit();
+    if (builtin.os.tag == .linux) {
+        try std.testing.expectEqualStrings("/fixture/config", browser.get("XDG_CONFIG_HOME").?);
+        try std.testing.expectEqualStrings("unix:path=/fixture/bus", browser.get("DBUS_SESSION_BUS_ADDRESS").?);
+    }
+    try std.testing.expect(browser.get("SSH_AUTH_SOCK") == null);
 }

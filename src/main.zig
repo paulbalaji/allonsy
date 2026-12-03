@@ -67,6 +67,7 @@ fn run(allocator: std.mem.Allocator, stdout: *std.Io.Writer, stderr: *std.Io.Wri
         .library => |command| app.library(command),
         .profile => |command| app.profile(command),
         .subscription => |command| app.subscription(command),
+        .backup => |command| app.backup(command),
         else => unreachable,
     };
 }

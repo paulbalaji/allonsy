@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Allonsy is a local video and audio downloader with a macOS desktop app and a Zig CLI for macOS and Linux.">
+  <meta name="description" content="Allonsy downloads video and audio on macOS, Linux, and Windows. Its desktop app and Zig CLI share one queue and library.">
   <meta name="theme-color" content="#101516">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Allonsy | Video you can keep">
-  <meta property="og:description" content="Inspect formats, queue downloads, and keep the files. A macOS app and a Zig CLI with one shared queue.">
+  <meta property="og:description" content="Inspect formats, queue downloads, and keep the files. The desktop app and Zig CLI share one queue.">
   <meta property="og:image" content="https://allonsy.download/assets/downloads.png">
   <link rel="canonical" href="https://allonsy.download/">
   <link rel="icon" type="image/png" href="assets/allonsy-mark.png">
@@ -38,10 +38,10 @@
         <h1 id="intro-title">Video you<br> can <em>keep.</em></h1>
         <p>Download video and audio to your own folders. Choose formats, run a queue, and find the finished files from the desktop app or the terminal.</p>
         <a class="primary-link" href="#install">Get started</a>
-        <p class="platforms">Desktop on macOS<br>CLI on macOS and Linux</p>
+        <p class="platforms">Desktop and CLI<br>macOS, Linux, and Windows</p>
       </div>
       <figure class="hero-shot screenshot">
-        <img src="assets/downloads.png" width="2180" height="1500" alt="Allonsy Downloads shows queued and completed jobs alongside a failed job with Retry and View log controls.">
+        <img src="assets/downloads.png" width="2180" height="1650" alt="Allonsy Downloads with a running job, row-wide progress, and Pause and Cancel controls.">
         <figcaption><span>Downloads · Sample jobs</span><a href="assets/downloads.png" aria-label="Full-size Downloads screenshot">Full size</a></figcaption>
       </figure>
     </section>
@@ -54,15 +54,15 @@
       <dl class="workflow-list">
         <div>
           <dt>Inspect</dt>
-          <dd>See available formats before downloading. Pick a specific one or keep the best available video and audio streams together in an MKV.</dd>
+          <dd>Inspect formats, select playlist entries, or pick several clips from a video. By default Allonsy keeps the best available streams together in an MKV.</dd>
         </div>
         <div>
           <dt>Queue</dt>
-          <dd>Batch downloads, follow progress, and open the log or retry a failed job. Save a profile for settings you reuse.</dd>
+          <dd>Paste or drop a batch of links and review it before adding jobs. Pause or resume a transfer and open logs from the queue.</dd>
         </div>
         <div>
           <dt>Find</dt>
-          <dd>Search completed downloads and open the file or show it in Finder. Check saved channel and playlist subscriptions for new media.</dd>
+          <dd>Find files by name or tag, save favorites, and convert media from the library. Check saved channels and playlists for new media.</dd>
         </div>
       </dl>
     </section>
@@ -81,7 +81,7 @@
         <a class="text-link" href="https://github.com/paulbalaji/allonsy/blob/main/README.md#cli-examples">See CLI examples</a>
       </div>
       <figure class="library-shot screenshot">
-        <img src="assets/library.png" width="2180" height="1500" loading="lazy" alt="A searchable library of downloaded video and audio files, with controls to open each file or show it in Finder.">
+        <img src="assets/library.png" width="2180" height="1500" loading="lazy" alt="The searchable Allonsy Library with file tags, favorites, and conversion controls.">
         <figcaption><span>Sample files in Library</span><a href="assets/library.png" aria-label="Full-size Library screenshot">Full size</a></figcaption>
       </figure>
     </section>
@@ -90,7 +90,7 @@
       <div class="install-inner chapter wrap">
         <div class="chapter-head">
           <h2 id="install-title">Get started.</h2>
-          <p>The desktop app is built from source on Apple Silicon and Intel Macs. The CLI also builds on Linux.</p>
+          <p>Choose an archive for your platform. Each includes the desktop app and the Zig CLI.</p>
           <a class="text-link" href="https://github.com/paulbalaji/allonsy/releases/latest">Latest release</a>
         </div>
         <div class="install-options">
@@ -115,9 +115,9 @@ open zig-out/Allonsy.app</code></pre>
             <a class="text-link" href="https://github.com/paulbalaji/allonsy/blob/main/README.md#open-the-desktop-app">Desktop prerequisites</a>
           </div>
           <div class="install-option">
-            <h3>Linux CLI</h3>
-            <p>Build with Zig 0.15.2 and install yt-dlp, FFmpeg, ffprobe, and Deno on your <code>PATH</code>.</p>
-            <a class="text-link" href="https://github.com/paulbalaji/allonsy/blob/main/README.md#build-and-test-from-source">Linux build instructions</a>
+            <h3>Linux and Windows</h3>
+            <p>Use the Linux x86-64 archive with WebKitGTK or the Windows x64 archive with WebView2. Install yt-dlp, FFmpeg, ffprobe, and Deno on your <code>PATH</code>.</p>
+            <a class="text-link" href="https://github.com/paulbalaji/allonsy/blob/main/README.md#open-the-desktop-app">Desktop requirements</a>
           </div>
         </div>
         <p id="copy-status" class="visually-hidden" role="status"></p>

@@ -4,10 +4,50 @@ const cli = @import("cli.zig");
 const download = @import("download.zig");
 const paths = @import("paths.zig");
 const state = @import("state.zig");
+const windows = @import("windows.zig");
 
 const Allocator = std.mem.Allocator;
 const fs = std.fs;
 const eq = std.mem.eql;
+var worker_signal: std.atomic.Value(u8) = .init(0);
+
+fn rememberWorkerSignal(signal: c_int) callconv(.c) void {
+    worker_signal.store(@intCast(signal), .monotonic);
+}
+
+fn rememberWindowsSignal(event: std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL {
+    // CTRL_C_EVENT and CTRL_BREAK_EVENT both interrupt the current run.
+    if (event != 0 and event != 1) return 0;
+    worker_signal.store(2, .monotonic);
+    return 1;
+}
+
+const WorkerSignals = if (builtin.os.tag == .windows) struct {
+    fn install() !@This() {
+        try std.os.windows.SetConsoleCtrlHandler(rememberWindowsSignal, true);
+        return .{};
+    }
+
+    fn restore(_: @This()) void {
+        std.os.windows.SetConsoleCtrlHandler(rememberWindowsSignal, false) catch {};
+    }
+} else struct {
+    interrupt: std.posix.Sigaction,
+    terminate: std.posix.Sigaction,
+
+    fn install() !@This() {
+        var previous: @This() = undefined;
+        const handler: std.posix.Sigaction = .{ .handler = .{ .handler = rememberWorkerSignal }, .mask = std.mem.zeroes(std.posix.sigset_t), .flags = 0 };
+        std.posix.sigaction(std.posix.SIG.INT, &handler, &previous.interrupt);
+        std.posix.sigaction(std.posix.SIG.TERM, &handler, &previous.terminate);
+        return previous;
+    }
+
+    fn restore(previous: @This()) void {
+        std.posix.sigaction(std.posix.SIG.INT, &previous.interrupt, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &previous.terminate, null);
+    }
+};
 
 pub const App = struct {
     allocator: Allocator,
@@ -40,7 +80,7 @@ pub const App = struct {
         const guard = try self.store.lock();
         defer guard.close();
         var data = try self.store.load(self.allocator);
-        var options = try self.jobOptions(data, request.profile, request.options);
+        var options = try self.jobOptions(data, request.profile, request.sources, request.options);
         if (request.disable_audio_extraction) options.audio_format = null;
         const id = try self.addJob(&data, request.sources, options);
         try self.store.save(data);
@@ -48,15 +88,64 @@ pub const App = struct {
         return id;
     }
 
-    fn jobOptions(self: App, data: state.State, name: ?[]const u8, options: download.Options) !download.Options {
+    pub fn enqueueSeparately(self: App, request: cli.DownloadRequest) ![]u64 {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        const ids = try self.allocator.alloc(u64, request.sources.len);
+        for (ids, 0..) |*id, index| {
+            const source = request.sources[index..][0..1];
+            var options = try self.jobOptions(data, request.profile, source, request.options);
+            if (request.disable_audio_extraction) options.audio_format = null;
+            id.* = try self.addJob(&data, source, options);
+        }
+        try self.store.save(data);
+        return ids;
+    }
+
+    fn jobOptions(self: App, data: state.State, name: ?[]const u8, sources: []const []const u8, options: download.Options) !download.Options {
+        var merged = try self.applyProfile(data, name, sources, options);
+        merged.output_dir = try paths.destination(self.allocator, self.home, merged.output_dir);
+        if (merged.cookies_file) |file| merged.cookies_file = try paths.absolute(self.allocator, self.home, file);
+        if (merged.before_download) |file| merged.before_download = try paths.absolute(self.allocator, self.home, file);
+        if (merged.after_download) |file| merged.after_download = try paths.absolute(self.allocator, self.home, file);
+        if (merged.on_failure) |file| merged.on_failure = try paths.absolute(self.allocator, self.home, file);
+        try download.validateOptions(merged);
+        return merged;
+    }
+
+    fn applyProfile(self: App, data: state.State, name: ?[]const u8, sources: []const []const u8, options: download.Options) !download.Options {
         var merged = options;
         if (name) |profile_name| {
             const index = indexOfName(state.Profile, data.profiles.items, profile_name) orelse
                 return self.report("Profile '{s}' does not exist", .{profile_name});
             merged = mergeOptions(data.profiles.items[index].options, options);
+        } else {
+            var matched: ?state.Profile = null;
+            for (data.profiles.items) |preset| {
+                for (sources) |source| {
+                    if (!sourceMatchesProfile(source, preset)) break;
+                } else {
+                    if (matched == null or preset.match_url != null) matched = preset;
+                    if (preset.match_url != null) break;
+                }
+            }
+            if (matched) |preset| merged = mergeOptions(preset.options, options);
         }
-        merged.output_dir = try paths.destination(self.allocator, self.home, merged.output_dir);
         return merged;
+    }
+
+    pub fn inspectionOptions(self: App, source: []const u8, name: ?[]const u8, options: download.Options) !download.Options {
+        const guard = try self.store.lock();
+        defer guard.close();
+        const data = try self.store.load(self.allocator);
+        const merged = try self.applyProfile(data, name, &.{source}, options);
+        return .{
+            .cookies_file = if (merged.cookies_file) |file| try paths.absolute(self.allocator, self.home, file) else null,
+            .cookies_browser = merged.cookies_browser,
+            .headers = merged.headers,
+            .extractor_args = merged.extractor_args,
+        };
     }
 
     fn addJob(self: App, data: *state.State, sources: []const []const u8, options: download.Options) !u64 {
@@ -72,6 +161,10 @@ pub const App = struct {
                 return 0;
             },
             .run => |id| return self.runQueue(id),
+            .pause, .cancel => |id| {
+                try self.interruptJob(id, null, if (command == .pause) .pause else .cancel);
+                return 0;
+            },
             .log => |id| {
                 const filename = try self.jobPath(self.allocator, id, "log");
                 const file = fs.openFileAbsolute(filename, .{}) catch |err| switch (err) {
@@ -97,19 +190,32 @@ pub const App = struct {
                 for (job.sources) |source| try self.stdout.print("\t{s}", .{source});
                 try self.stdout.writeByte('\n');
             },
-            .retry, .remove => |id| {
+            .retry_failed => {
+                var count: usize = 0;
+                for (data.jobs.items) |*job| {
+                    if (job.status != .failed) continue;
+                    job.status = .queued;
+                    job.exit_code = null;
+                    count += 1;
+                }
+                if (count != 0) try self.store.save(data);
+                try self.stdout.print("Queued {d} failed jobs\n", .{count});
+            },
+            .retry, .resume_job, .remove => |id| {
                 const index = indexOfId(state.Job, data.jobs.items, id) orelse
                     return self.report("Job #{d} does not exist", .{id});
                 const job = &data.jobs.items[index];
                 if (job.status == .running) {
                     const runner = try self.runnerLock();
                     defer runner.close();
-                    const results = try self.jobPath(self.allocator, id, "jsonl");
-                    try recordResults(self.allocator, &data, id, results);
-                    job.status = .failed;
+                    try self.recoverJob(&data, job);
                 }
-                if (command == .retry) {
-                    if (job.status != .failed) return self.report("Job #{d} is {s}", .{ id, @tagName(job.status) });
+                if (command != .remove) {
+                    const allowed: state.Status = if (command == .retry) .failed else .paused;
+                    if (job.status != allowed) {
+                        try self.store.save(data);
+                        return self.report("Job #{d} is {s}", .{ id, @tagName(job.status) });
+                    }
                     job.status = .queued;
                     job.exit_code = null;
                 } else {
@@ -126,6 +232,49 @@ pub const App = struct {
         return 0;
     }
 
+    pub fn interruptJob(self: App, id: u64, attempt: ?u64, action: download.Interruption) !void {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        const index = indexOfId(state.Job, data.jobs.items, id) orelse
+            return self.report("Job #{d} does not exist", .{id});
+        const job = &data.jobs.items[index];
+        if (attempt) |expected| {
+            if (job.attempt != expected or job.status != .running) return self.report("Job #{d} has changed. Refresh the queue.", .{id});
+        }
+        switch (job.status) {
+            .queued, .paused => job.status = switch (action) {
+                .pause => .paused,
+                .cancel => .cancelled,
+            },
+            .running => {
+                // A missing worker means this attempt was interrupted by a crash.
+                // Record its outputs before applying the requested state transition.
+                const runner = self.store.lockRunner() catch |err| switch (err) {
+                    error.WouldBlock => {
+                        if (job.interruption != null) return self.report("Job #{d} is already stopping", .{id});
+                        job.interruption = action;
+                        try self.store.save(data);
+                        return;
+                    },
+                    else => return err,
+                };
+                defer runner.close();
+                try self.drainWindowsWorker();
+                const results = try self.jobPath(self.allocator, id, "jsonl");
+                try recordResults(self.allocator, &data, id, results);
+                job.interruption = null;
+                job.status = if (action == .pause) .paused else .cancelled;
+                try self.store.save(data);
+                try self.removeJobFile(results);
+                return;
+            },
+            .complete, .failed, .cancelled => return self.report("Job #{d} is {s}", .{ id, @tagName(job.status) }),
+        }
+        job.exit_code = null;
+        try self.store.save(data);
+    }
+
     pub fn runQueue(self: App, id: ?u64) !u8 {
         const runner = try self.runnerLock();
         defer runner.close();
@@ -138,30 +287,52 @@ pub const App = struct {
         if (ids.len == 0) return 0;
 
         const tools = try download.findPrograms(self.allocator, self.env, self.home, self.stderr);
-        // Keep the worker lock in yt-dlp if Allonsy is killed before the child exits.
-        _ = try std.posix.fcntl(runner.handle, std.posix.F.SETFD, 0);
+        worker_signal.store(0, .monotonic);
+        const signals = try WorkerSignals.install();
+        defer signals.restore();
+        if (builtin.os.tag != .windows) {
+            // Keep the worker lock in yt-dlp if Allonsy is killed before the child exits.
+            _ = try std.posix.fcntl(runner.handle, std.posix.F.SETFD, 0);
+        }
         var exit_code: u8 = 0;
         for (ids) |id| {
+            if (worker_signal.load(.monotonic) != 0) break;
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const allocator = arena.allocator();
             const job = (try self.startJob(allocator, id)) orelse continue;
             const results_path = try self.jobPath(allocator, id, "jsonl");
-            const status = self.executeJob(allocator, tools, job, results_path) catch |err| blk: {
+            var interruption: ?download.Interruption = null;
+            const status = self.executeJob(allocator, tools, job, results_path, &interruption) catch |err| blk: {
                 try self.stderr.print("Job #{d}: {s}\n", .{ id, @errorName(err) });
                 break :blk 1;
             };
-            try self.finishJob(allocator, id, status, results_path);
-            if (status != 0 and exit_code == 0) exit_code = status;
+            const signal = worker_signal.load(.monotonic);
+            try self.finishJob(allocator, id, status, if (signal == 0) interruption else null, results_path);
+            if (interruption == null and status != 0 and exit_code == 0) exit_code = status;
         }
+        const signal = worker_signal.load(.monotonic);
+        if (signal != 0) return 128 + signal;
         return exit_code;
     }
 
     fn runnerLock(self: App) !fs.File {
-        return self.store.lockRunner() catch |err| switch (err) {
+        const runner = self.store.lockRunner() catch |err| return switch (err) {
             error.WouldBlock => self.report("A queue worker is already running", .{}),
             else => err,
         };
+        errdefer runner.close();
+        try self.drainWindowsWorker();
+        return runner;
+    }
+
+    fn drainWindowsWorker(self: App) !void {
+        if (builtin.os.tag == .windows) {
+            const key = try self.store.directory.realpathAlloc(self.allocator, ".");
+            defer self.allocator.free(key);
+            const job = try windows.ProcessJob.init(self.allocator, key);
+            job.close();
+        }
     }
 
     fn pendingJobs(self: App, requested: ?[]const u64) ![]const u64 {
@@ -171,9 +342,7 @@ pub const App = struct {
         var recovered = false;
         for (data.jobs.items) |*job| {
             if (job.status != .running) continue;
-            const results = try self.jobPath(self.allocator, job.id, "jsonl");
-            try recordResults(self.allocator, &data, job.id, results);
-            job.status = .failed;
+            try self.recoverJob(&data, job);
             recovered = true;
         }
         if (recovered) try self.store.save(data);
@@ -194,6 +363,16 @@ pub const App = struct {
         return ids.items;
     }
 
+    fn recoverJob(self: App, data: *state.State, job: *state.Job) !void {
+        const results = try self.jobPath(self.allocator, job.id, "jsonl");
+        try recordResults(self.allocator, data, job.id, results);
+        job.status = if (job.interruption) |action| switch (action) {
+            .pause => .paused,
+            .cancel => .cancelled,
+        } else .failed;
+        job.interruption = null;
+    }
+
     fn startJob(self: App, allocator: Allocator, id: u64) !?state.Job {
         const guard = try self.store.lock();
         defer guard.close();
@@ -201,12 +380,13 @@ pub const App = struct {
         const index = indexOfId(state.Job, data.jobs.items, id) orelse return null;
         const job = &data.jobs.items[index];
         if (job.status != .queued) return null;
+        job.attempt = try std.math.add(u64, job.attempt, 1);
         job.status = .running;
         try self.store.save(data);
         return job.*;
     }
 
-    fn executeJob(self: App, allocator: Allocator, tools: download.Programs, job: state.Job, results_path: []const u8) !u8 {
+    fn executeJob(self: App, allocator: Allocator, tools: download.Programs, job: state.Job, results_path: []const u8, interruption: *?download.Interruption) !u8 {
         const filename = try self.jobPath(allocator, job.id, "log");
         const log_file = try fs.createFileAbsolute(filename, .{ .truncate = false, .mode = 0o600 });
         defer log_file.close();
@@ -214,31 +394,87 @@ pub const App = struct {
         var log = log_file.writerStreaming(&.{});
         try log.interface.print("\nJob #{d}\n", .{job.id});
 
-        return self.downloadJob(allocator, tools, job, results_path, &log.interface) catch |err| {
+        return self.downloadJob(allocator, tools, job, results_path, &log.interface, interruption) catch |err| {
             try log.interface.print("allonsy: {s}\n", .{@errorName(err)});
             return err;
         };
     }
 
-    fn downloadJob(self: App, allocator: Allocator, tools: download.Programs, job: state.Job, results_path: []const u8, log: *std.Io.Writer) !u8 {
+    const RunningJob = struct {
+        store: state.Store,
+        id: u64,
+        attempt: u64,
+
+        fn readInterruption(context: *const anyopaque) !?download.Interruption {
+            if (worker_signal.load(.monotonic) != 0) return .cancel;
+            const job: *const RunningJob = @ptrCast(@alignCast(context));
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            const guard = try job.store.lock();
+            defer guard.close();
+            const data = try job.store.load(arena.allocator());
+            const index = indexOfId(state.Job, data.jobs.items, job.id) orelse return error.JobNotFound;
+            const current = data.jobs.items[index];
+            if (current.status != .running or current.attempt != job.attempt) return error.InvalidAttempt;
+            return current.interruption;
+        }
+    };
+
+    fn downloadJob(self: App, allocator: Allocator, tools: download.Programs, job: state.Job, results_path: []const u8, log: *std.Io.Writer, interruption: *?download.Interruption) !u8 {
         const output = try paths.destination(allocator, self.home, job.options.output_dir);
         if (!eq(u8, output, "/")) try fs.cwd().makePath(output);
-        return download.run(allocator, self.env, tools, output, job.sources, job.options, self.stdout, .{
+        const running = RunningJob{ .store = self.store, .id = job.id, .attempt = job.attempt };
+        const capture: download.Capture = .{
             .log = log,
             .results_path = results_path,
             .stderr = self.stderr,
             .live = self.live_output,
-        });
+            .control = .{ .context = &running, .read = RunningJob.readInterruption, .applied = interruption },
+            .process_group_key = if (builtin.os.tag == .windows) try self.store.directory.realpathAlloc(allocator, ".") else "",
+        };
+        if (job.options.before_download) |hook| {
+            try log.writeAll("[allonsy] Before download\n");
+            const status = try self.runHook(allocator, hook, job.sources, capture);
+            if (interruption.* != null) return 1;
+            if (status != 0) return status;
+        }
+        const status = try download.run(allocator, self.env, tools, output, job.sources, job.options, self.stdout, capture);
+        if (interruption.* != null) return status;
+        if (status != 0) {
+            if (job.options.on_failure) |hook| {
+                try log.writeAll("[allonsy] After downloader failure\n");
+                const hook_status = self.runHook(allocator, hook, job.sources, capture) catch |err| blk: {
+                    try log.print("allonsy: failure hook: {s}\n", .{@errorName(err)});
+                    break :blk 0;
+                };
+                if (hook_status != 0) try log.print("allonsy: failure hook exited with {d}\n", .{hook_status});
+            }
+            return status;
+        }
+        if (job.options.after_download) |hook| {
+            try log.writeAll("[allonsy] After download\n");
+            return self.runHook(allocator, hook, job.sources, capture);
+        }
+        return status;
     }
 
-    fn finishJob(self: App, allocator: Allocator, id: u64, status: u8, results_path: []const u8) !void {
+    fn runHook(self: App, allocator: Allocator, executable: []const u8, sources: []const []const u8, capture: download.Capture) !u8 {
+        const argv = try std.mem.concat(allocator, []const u8, &.{ &.{executable}, sources });
+        return download.runHook(allocator, self.env, argv, self.stdout, capture);
+    }
+
+    fn finishJob(self: App, allocator: Allocator, id: u64, status: u8, interruption: ?download.Interruption, results_path: []const u8) !void {
         const guard = try self.store.lock();
         defer guard.close();
         var data = try self.store.load(allocator);
         const index = indexOfId(state.Job, data.jobs.items, id) orelse return error.JobNotFound;
         const job = &data.jobs.items[index];
-        job.exit_code = status;
-        job.status = if (status == 0) .complete else .failed;
+        job.interruption = null;
+        job.exit_code = if (status != 0 and interruption != null) null else status;
+        job.status = if (status == 0) .complete else if (interruption) |action| switch (action) {
+            .pause => .paused,
+            .cancel => .cancelled,
+        } else .failed;
         try recordResults(allocator, &data, id, results_path);
         try self.store.save(data);
         try self.removeJobFile(results_path);
@@ -270,7 +506,17 @@ pub const App = struct {
             .set => |request| {
                 var options = request.options;
                 if (options.output_dir) |dir| options.output_dir = try paths.absolute(self.allocator, self.home, dir);
-                const item: state.Profile = .{ .name = request.name, .options = options };
+                if (options.cookies_file) |file| options.cookies_file = try paths.absolute(self.allocator, self.home, file);
+                if (options.before_download) |file| options.before_download = try paths.absolute(self.allocator, self.home, file);
+                if (options.after_download) |file| options.after_download = try paths.absolute(self.allocator, self.home, file);
+                if (options.on_failure) |file| options.on_failure = try paths.absolute(self.allocator, self.home, file);
+                try download.validateOptions(options);
+                if (!validProfileMatch(request)) return self.report("Use one hostname or an HTTPS or HTTP URL pattern with an exact hostname and optional * in the path", .{});
+                if (profileConflict(data.profiles.items, request)) |conflict| {
+                    return self.report("Automatic rule already matches profile '{s}'", .{conflict});
+                }
+                var item = request;
+                item.options = options;
                 if (indexOfName(state.Profile, data.profiles.items, item.name)) |index| {
                     data.profiles.items[index] = item;
                 } else try data.profiles.append(self.allocator, item);
@@ -303,7 +549,7 @@ pub const App = struct {
         var data = try self.store.load(self.allocator);
         switch (command) {
             .list => for (data.subscriptions.items) |item| {
-                try self.stdout.print("{s}\tevery {d}h\t{s}\n", .{ item.name, item.every_hours, item.source });
+                try self.stdout.print("{s}\tevery {d}h\t{s}{s}\n", .{ item.name, item.every_hours, item.source, if (item.enabled) "" else "\tpaused" });
             },
             .add => |request| {
                 if (indexOfName(state.Subscription, data.subscriptions.items, request.name) != null) {
@@ -328,9 +574,23 @@ pub const App = struct {
                 _ = data.subscriptions.orderedRemove(index);
                 try self.store.save(data);
             },
+            .active => |request| {
+                const index = indexOfName(state.Subscription, data.subscriptions.items, request.name) orelse
+                    return self.report("Subscription '{s}' does not exist", .{request.name});
+                data.subscriptions.items[index].enabled = request.enabled;
+                try self.store.save(data);
+            },
             .run => unreachable,
         }
         return 0;
+    }
+
+    pub fn setAutomaticChecks(self: App, enabled: bool) !void {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        data.auto_check_subscriptions = enabled;
+        try self.store.save(data);
     }
 
     fn scheduleSubscriptions(self: App, name: ?[]const u8) ![]const u64 {
@@ -338,21 +598,28 @@ pub const App = struct {
         defer guard.close();
         var data = try self.store.load(self.allocator);
         if (name) |selected| {
-            if (indexOfName(state.Subscription, data.subscriptions.items, selected) == null) {
+            const index = indexOfName(state.Subscription, data.subscriptions.items, selected) orelse
                 return self.report("Subscription '{s}' does not exist", .{selected});
-            }
+            if (!data.subscriptions.items[index].enabled)
+                return self.report("Enable checks for subscription '{s}' first", .{selected});
         }
         const now = std.time.timestamp();
         var ids: std.ArrayList(u64) = .empty;
         var changed = false;
+        for (data.jobs.items) |*job| {
+            if (job.status != .running) continue;
+            try self.recoverJob(&data, job);
+            changed = true;
+        }
         for (data.subscriptions.items) |*entry| {
             if (name) |selected| {
                 if (!eq(u8, entry.name, selected)) continue;
-            }
+            } else if (!entry.enabled) continue;
 
             const archive = try self.subscriptionArchive(entry.*);
             const previous = findSubscriptionJob(data.jobs.items, archive);
             if (previous) |job| {
+                if (job.status == .paused) continue;
                 if (job.status == .queued) {
                     try ids.append(self.allocator, job.id);
                     continue;
@@ -361,7 +628,7 @@ pub const App = struct {
             if (name == null and entry.next_due > now) continue;
 
             const id = if (previous) |job| blk: {
-                if (job.status == .complete) break :blk try self.addSubscriptionJob(&data, entry.*, archive);
+                if (job.status == .complete or job.status == .cancelled) break :blk try self.addSubscriptionJob(&data, entry.*, archive);
                 job.status = .queued;
                 job.exit_code = null;
                 break :blk job.id;
@@ -376,9 +643,9 @@ pub const App = struct {
     }
 
     fn addSubscriptionJob(self: App, data: *state.State, entry: state.Subscription, archive: []const u8) !u64 {
-        var options = try self.jobOptions(data.*, entry.profile, .{ .playlist = true });
-        options.archive = archive;
         const sources = try self.allocator.dupe([]const u8, &.{entry.source});
+        var options = try self.jobOptions(data.*, entry.profile, sources, .{ .playlist = true });
+        options.archive = archive;
         return self.addJob(data, sources, options);
     }
 
@@ -393,20 +660,65 @@ pub const App = struct {
 
     pub fn library(self: App, command: cli.LibraryAction) !u8 {
         switch (command) {
+            .export_json => try writeJson(self.stdout, try self.libraryDocument()),
             .list => |query| {
                 const guard = try self.store.lock();
                 defer guard.close();
                 const data = try self.store.load(self.allocator);
                 for (data.media.items) |item| {
                     if (query) |term| {
-                        if (std.ascii.indexOfIgnoreCase(item.path, term) == null) continue;
+                        if (!matchesMedia(item, term)) continue;
                     }
                     try self.stdout.print("{d}\t{s}\n", .{ item.id, item.path });
                 }
                 return 0;
             },
+            .import_file => |input| {
+                const path = try paths.absolute(self.allocator, self.home, input);
+                const info = try fs.cwd().statFile(path);
+                if (info.kind != .file) return self.report("Choose an existing file", .{});
+                const guard = try self.store.lock();
+                defer guard.close();
+                var data = try self.store.load(self.allocator);
+                for (data.media.items) |item| {
+                    if (eq(u8, item.path, path)) return 0;
+                }
+                const id = try data.allocateId();
+                try data.media.append(self.allocator, .{ .id = id, .path = path, .bytes = info.size });
+                try self.store.save(data);
+                try self.stdout.print("Imported #{d}\n", .{id});
+            },
+            .favorite, .details => {
+                const id = if (command == .favorite) command.favorite.id else command.details.id;
+                const guard = try self.store.lock();
+                defer guard.close();
+                var data = try self.store.load(self.allocator);
+                const index = indexOfId(state.Media, data.media.items, id) orelse
+                    return self.report("Library item #{d} does not exist", .{id});
+                if (command == .favorite) {
+                    data.media.items[index].favorite = command.favorite.enabled;
+                } else {
+                    if (command.details.tags) |input| {
+                        var tags: std.ArrayList([]const u8) = .empty;
+                        var pieces = std.mem.splitScalar(u8, input, ',');
+                        while (pieces.next()) |piece| {
+                            const tag = std.mem.trim(u8, piece, " \t\r\n");
+                            if (tag.len == 0 or containsTag(tags.items, tag)) continue;
+                            if (tags.items.len == 20 or tag.len > 80) return self.report("Use up to 20 tags of at most 80 bytes", .{});
+                            try tags.append(self.allocator, tag);
+                        }
+                        data.media.items[index].tags = tags.items;
+                    }
+                    if (command.details.notes) |input| {
+                        if (input.len > 4096) return self.report("Use a note of at most 4,096 bytes", .{});
+                        data.media.items[index].notes = if (input.len == 0) null else input;
+                    }
+                }
+                try self.store.save(data);
+            },
             .open, .reveal => |id| {
                 const item = try self.mediaItem(id, false);
+                if (builtin.os.tag == .windows) return windows.openPath(self.allocator, item.path, command == .reveal);
                 if (builtin.os.tag == .macos) {
                     const args: []const []const u8 = if (command == .reveal)
                         &.{ "/usr/bin/open", "-R", item.path }
@@ -421,11 +733,157 @@ pub const App = struct {
             .convert => |request| {
                 const item = try self.mediaItem(request.id, false);
                 const output = try paths.absolute(self.allocator, self.home, request.output);
+                if (fs.cwd().statFile(output)) |_| {
+                    return self.report("Choose a new output filename. The selected file already exists.", .{});
+                } else |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                }
                 const ffmpeg = try download.findFfmpeg(self.allocator, self.env, self.stderr);
                 return runProcess(self.allocator, self.env, &.{ ffmpeg, "-nostdin", "-n", "-i", item.path, output });
             },
         }
         return 0;
+    }
+
+    fn libraryDocument(self: App) !LibraryDocument {
+        return .{ .media = blk: {
+            const guard = try self.store.lock();
+            defer guard.close();
+            break :blk (try self.store.load(self.allocator)).media.items;
+        } };
+    }
+
+    pub fn exportLibrary(self: App, destination: []const u8) !void {
+        try self.saveJsonFile(destination, try self.libraryDocument());
+    }
+
+    const LibraryDocument = struct { version: u32 = 1, media: []state.Media };
+    const BackupDocument = struct {
+        version: u32 = 1,
+        profiles: []state.Profile,
+        subscriptions: []SavedSubscription,
+        media: []state.Media,
+    };
+    const SavedSubscription = struct { subscription: state.Subscription, archive: ?[]const u8 = null };
+
+    pub fn backup(self: App, operation: cli.BackupAction) !u8 {
+        switch (operation) {
+            .save => |destination| {
+                const runner = try self.runnerLock();
+                defer runner.close();
+                const lock = try self.store.lock();
+                defer lock.close();
+                const data = try self.store.load(self.allocator);
+                const sources = try self.allocator.alloc(SavedSubscription, data.subscriptions.items.len);
+                for (sources, data.subscriptions.items) |*saved, entry| {
+                    saved.* = .{ .subscription = entry };
+                    const archive = try self.subscriptionArchive(entry);
+                    saved.archive = fs.cwd().readFileAlloc(self.allocator, archive, std.math.maxInt(usize)) catch |err| switch (err) {
+                        error.FileNotFound => null,
+                        else => return err,
+                    };
+                }
+                const backup_data: BackupDocument = .{ .profiles = data.profiles.items, .subscriptions = sources, .media = data.media.items };
+                try self.saveJsonFile(destination, backup_data);
+            },
+            .restore => |filename| try self.restoreBackup(filename),
+        }
+        return 0;
+    }
+
+    fn restoreBackup(self: App, filename: []const u8) !void {
+        const input_path = try paths.absolute(self.allocator, self.home, filename);
+        const input = try fs.openFileAbsolute(input_path, .{});
+        defer input.close();
+        var buffer: [4096]u8 = undefined;
+        var reader = input.reader(&buffer);
+        var json = std.json.Reader.init(self.allocator, &reader.interface);
+        defer json.deinit();
+        const payload = try std.json.parseFromTokenSourceLeaky(BackupDocument, self.allocator, &json, .{});
+        if (payload.version != 1) return self.report("Unsupported backup version", .{});
+
+        const worker = try self.runnerLock();
+        defer worker.close();
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        for (payload.profiles) |preset| {
+            if (preset.name.len == 0 or indexOfName(state.Profile, data.profiles.items, preset.name) != null) continue;
+            try download.validateOptions(preset.options);
+            if (!validProfileMatch(preset)) return self.report("Backup has an invalid automatic profile rule", .{});
+            if (profileConflict(data.profiles.items, preset) == null) {
+                var incoming = preset;
+                incoming.options.before_download = null;
+                incoming.options.after_download = null;
+                incoming.options.on_failure = null;
+                try data.profiles.append(self.allocator, incoming);
+            }
+        }
+        for (payload.media) |item| {
+            if (!fs.path.isAbsolute(item.path)) continue;
+            for (data.media.items) |existing| {
+                if (eq(u8, item.path, existing.path)) break;
+            } else {
+                var incoming = item;
+                incoming.id = try data.allocateId();
+                incoming.job_id = null;
+                try data.media.append(self.allocator, incoming);
+            }
+        }
+        for (payload.subscriptions) |saved| {
+            var entry = saved.subscription;
+            if (entry.name.len == 0 or entry.source.len == 0 or entry.every_hours == 0 or
+                indexOfName(state.Subscription, data.subscriptions.items, entry.name) != null) continue;
+            if (entry.profile) |name| {
+                if (indexOfName(state.Profile, data.profiles.items, name) == null) continue;
+            }
+            entry.enabled = false;
+            try data.subscriptions.append(self.allocator, entry);
+        }
+        try self.store.save(data);
+        // Keep sources paused until the user enables them. With state saved first,
+        // a failed archive write can be retried without leaving orphan archives.
+        for (payload.subscriptions) |saved| {
+            const contents = saved.archive orelse continue;
+            const index = indexOfName(state.Subscription, data.subscriptions.items, saved.subscription.name) orelse continue;
+            const entry = data.subscriptions.items[index];
+            if (entry.enabled or !eq(u8, entry.source, saved.subscription.source)) continue;
+            try self.restoreArchive(entry, contents);
+        }
+    }
+
+    fn restoreArchive(self: App, subscription_entry: state.Subscription, contents: []const u8) !void {
+        const archive = try self.subscriptionArchive(subscription_entry);
+        const filename = fs.path.basename(archive);
+        if (self.store.directory.statFile(filename)) |_| {
+            return;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        var buffer: [4096]u8 = undefined;
+        var output = try self.store.directory.atomicFile(filename, .{ .mode = 0o600, .write_buffer = &buffer });
+        defer output.deinit();
+        try output.file_writer.interface.writeAll(contents);
+        try output.flush();
+        try output.file_writer.file.sync();
+        try output.renameIntoPlace();
+    }
+
+    fn saveJsonFile(self: App, destination: []const u8, document: anytype) !void {
+        const path = try paths.absolute(self.allocator, self.home, destination);
+        const file = fs.createFileAbsolute(path, .{ .exclusive = true, .mode = 0o600 }) catch |err| switch (err) {
+            error.PathAlreadyExists => return self.report("Choose a new output filename. The selected file already exists.", .{}),
+            else => return err,
+        };
+        errdefer fs.deleteFileAbsolute(path) catch {};
+        defer file.close();
+        var buffer: [4096]u8 = undefined;
+        var output = file.writerStreaming(&buffer);
+        try writeJson(&output.interface, document);
+        try output.interface.flush();
+        try file.sync();
     }
 
     fn mediaItem(self: App, id: u64, forget: bool) !state.Media {
@@ -448,6 +906,108 @@ pub const App = struct {
     }
 };
 
+fn writeJson(output: *std.Io.Writer, document: anytype) !void {
+    try std.json.Stringify.value(document, .{ .whitespace = .indent_2 }, output);
+    try output.writeByte('\n');
+}
+
+fn matchesMedia(item: state.Media, term: []const u8) bool {
+    if (std.ascii.indexOfIgnoreCase(item.path, term) != null) return true;
+    if (std.ascii.indexOfIgnoreCase(item.notes orelse "", term) != null) return true;
+    for (item.tags) |tag| {
+        if (std.ascii.indexOfIgnoreCase(tag, term) != null) return true;
+    }
+    return false;
+}
+
+fn validMatchHost(host: []const u8) bool {
+    if (host.len == 0 or host.len > 253) return false;
+    var labels = std.mem.splitScalar(u8, host, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0 or label.len > 63 or label[0] == '-' or label[label.len - 1] == '-') return false;
+        for (label) |character| {
+            if (!std.ascii.isAlphanumeric(character) and character != '-') return false;
+        }
+    }
+    return true;
+}
+
+fn httpUri(value: []const u8) ?std.Uri {
+    const uri = std.Uri.parse(value) catch return null;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return null;
+    return uri;
+}
+
+fn uriPath(uri: std.Uri) []const u8 {
+    return switch (uri.path) {
+        .raw, .percent_encoded => |value| if (value.len == 0) "/" else value,
+    };
+}
+
+fn validProfileMatch(preset: state.Profile) bool {
+    if (preset.match_host) |host| return preset.match_url == null and validMatchHost(host);
+    const uri = httpUri(preset.match_url orelse return true) orelse return false;
+    if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return false;
+    var buffer: [253]u8 = undefined;
+    return validMatchHost(uri.getHost(&buffer) catch return false);
+}
+
+fn profileConflict(profiles: []const state.Profile, preset: state.Profile) ?[]const u8 {
+    for (profiles) |existing| {
+        if (eq(u8, preset.name, existing.name)) continue;
+        if (preset.match_host) |host| {
+            if (std.ascii.eqlIgnoreCase(host, existing.match_host orelse continue)) return existing.name;
+        }
+        if (preset.match_url) |url| {
+            if (eq(u8, url, existing.match_url orelse continue)) return existing.name;
+        }
+    }
+    return null;
+}
+
+fn sourceMatchesProfile(source: []const u8, preset: state.Profile) bool {
+    if (download.isVideoId(source)) return std.ascii.eqlIgnoreCase(preset.match_host orelse return false, "youtu.be");
+    const uri = httpUri(source) orelse return false;
+    var buffer: [253]u8 = undefined;
+    const host = uri.getHost(&buffer) catch return false;
+    if (preset.match_host) |name| return std.ascii.eqlIgnoreCase(name, host);
+    const pattern = httpUri(preset.match_url orelse return false) orelse return false;
+    var pattern_buffer: [253]u8 = undefined;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, pattern.scheme) or uri.port != pattern.port or
+        !std.ascii.eqlIgnoreCase(host, pattern.getHost(&pattern_buffer) catch return false)) return false;
+    const path = uriPath(uri);
+    if (std.mem.indexOfScalar(u8, path, '\\') != null or
+        std.ascii.indexOfIgnoreCase(path, "%2f") != null or std.ascii.indexOfIgnoreCase(path, "%5c") != null) return false;
+    var components = std.mem.splitScalar(u8, path, '/');
+    while (components.next()) |component| {
+        for ([_][]const u8{ ".", "..", "%2e", ".%2e", "%2e.", "%2e%2e" }) |dot_segment| {
+            if (std.ascii.eqlIgnoreCase(component, dot_segment)) return false;
+        }
+    }
+    return matchesPathPattern(path, uriPath(pattern));
+}
+
+fn matchesPathPattern(path: []const u8, pattern: []const u8) bool {
+    var pieces = std.mem.splitScalar(u8, pattern, '*');
+    const prefix = pieces.next() orelse unreachable;
+    if (pieces.peek() == null) return eq(u8, path, prefix);
+    if (!std.mem.startsWith(u8, path, prefix)) return false;
+    var remaining = path[prefix.len..];
+    while (pieces.next()) |piece| {
+        if (pieces.peek() == null) return std.mem.endsWith(u8, remaining, piece);
+        const found = std.mem.indexOf(u8, remaining, piece) orelse return false;
+        remaining = remaining[found + piece.len ..];
+    }
+    return false;
+}
+
+fn containsTag(tags: []const []const u8, term: []const u8) bool {
+    for (tags) |tag| {
+        if (std.ascii.eqlIgnoreCase(tag, term)) return true;
+    }
+    return false;
+}
+
 fn recordResults(allocator: Allocator, data: *state.State, id: u64, results_path: []const u8) !void {
     const file = fs.openFileAbsolute(results_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return,
@@ -457,20 +1017,24 @@ fn recordResults(allocator: Allocator, data: *state.State, id: u64, results_path
     // A path byte can expand to six bytes when JSON-escaped.
     var buffer: [6 * fs.max_path_bytes + 4]u8 = undefined;
     var reader = file.readerStreaming(&buffer);
-    var known: std.StringHashMapUnmanaged(void) = .empty;
+    var known: std.StringHashMapUnmanaged(usize) = .empty;
     defer known.deinit(allocator);
-    for (data.media.items) |media| try known.put(allocator, media.path, {});
+    for (data.media.items, 0..) |media, index| try known.put(allocator, media.path, index);
     while (try reader.interface.takeDelimiter('\n')) |line| {
         const item = std.json.parseFromSliceLeaky([]const u8, allocator, line, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,
         };
-        if (!fs.path.isAbsolute(item) or known.contains(item)) continue;
+        if (!fs.path.isAbsolute(item)) continue;
+        if (known.get(item)) |index| {
+            if (data.media.items[index].job_id == null) data.media.items[index].job_id = id;
+            continue;
+        }
         const stat = fs.cwd().statFile(item) catch continue;
         if (stat.kind != .file) continue;
         const media_id = try data.allocateId();
-        try data.media.append(allocator, .{ .id = media_id, .path = item, .job_id = id });
-        try known.put(allocator, item, {});
+        try data.media.append(allocator, .{ .id = media_id, .path = item, .job_id = id, .bytes = stat.size });
+        try known.put(allocator, item, data.media.items.len - 1);
     }
 }
 
@@ -506,14 +1070,25 @@ fn mergeOptions(base: download.Options, overrides: download.Options) download.Op
         .auto_subs = overrides.auto_subs or base.auto_subs,
         .thumbnail = overrides.thumbnail or base.thumbnail,
         .info_json = overrides.info_json or base.info_json,
-        .section = overrides.section orelse base.section,
+        .section = if (overrides.sections.len != 0) null else overrides.section orelse base.section,
+        .sections = if (overrides.sections.len != 0 or overrides.section != null) overrides.sections else base.sections,
         .rate_limit = overrides.rate_limit orelse base.rate_limit,
+        .filename = overrides.filename orelse base.filename,
+        .cookies_file = if (overrides.cookies_browser != null) overrides.cookies_file else overrides.cookies_file orelse base.cookies_file,
+        .cookies_browser = if (overrides.cookies_file != null) overrides.cookies_browser else overrides.cookies_browser orelse base.cookies_browser,
+        .headers = if (overrides.headers.len != 0) overrides.headers else base.headers,
+        .extractor_args = overrides.extractor_args orelse base.extractor_args,
+        .postprocessor_args = overrides.postprocessor_args orelse base.postprocessor_args,
+        .before_download = overrides.before_download orelse base.before_download,
+        .after_download = overrides.after_download orelse base.after_download,
+        .on_failure = overrides.on_failure orelse base.on_failure,
     };
 }
 
 pub fn runProcess(allocator: Allocator, env: *const std.process.EnvMap, args: []const []const u8) !u8 {
     var child = std.process.Child.init(args, allocator);
     child.env_map = env;
+    if (builtin.os.tag == .windows) child.create_no_window = true;
     return switch (try child.spawnAndWait()) {
         .Exited => |status| status,
         .Signal => |signal| @intCast(@min(128 + signal, 255)),
@@ -566,9 +1141,10 @@ test "partial failure records playable results and retry keeps one library entry
     for (0..2) |attempt| {
         if (attempt > 0) try std.testing.expectEqual(@as(u8, 0), try app.queue(.{ .retry = id }));
         const job = (try app.startJob(allocator, id)).?;
-        const status = try app.executeJob(allocator, tools, job, results);
+        var interruption: ?download.Interruption = null;
+        const status = try app.executeJob(allocator, tools, job, results, &interruption);
         try std.testing.expectEqual(@as(u8, 7), status);
-        try app.finishJob(allocator, id, status, results);
+        try app.finishJob(allocator, id, status, interruption, results);
 
         const guard = try app.store.lock();
         defer guard.close();
@@ -576,7 +1152,7 @@ test "partial failure records playable results and retry keeps one library entry
         try std.testing.expectEqual(state.Status.failed, data.jobs.items[0].status);
         try std.testing.expectEqual(@as(?u8, 7), data.jobs.items[0].exit_code);
         try std.testing.expectEqual(@as(usize, 1), data.media.items.len);
-        try std.testing.expectEqual(id, data.media.items[0].job_id);
+        try std.testing.expectEqual(@as(?u64, id), data.media.items[0].job_id);
         try std.testing.expectEqualStrings("Fake clip.mkv", fs.path.basename(data.media.items[0].path));
     }
     try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "fixture failure") != null);

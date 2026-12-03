@@ -1,6 +1,6 @@
 """Verify the desktop engine and CLI use the same state through their entry points."""
 
-import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,20 +15,22 @@ def main():
         env = dict(os.environ, HOME=directory, XDG_STATE_HOME=directory)
 
         def run_cli(*args):
-            return subprocess.check_output([str(cli), *args], env=env, text=True)
+            return subprocess.check_output([str(cli), *args], env=env, encoding="utf-8")
 
         def request(op, **fields):
             result = subprocess.run(
                 [str(engine)], input=json.dumps({"op": op, **fields}),
-                capture_output=True, text=True, env=env, check=True,
+                capture_output=True, encoding="utf-8", env=env, check=True,
             )
             return json.loads(result.stdout)
 
         empty = request("snapshot")["data"]
         assert empty["jobs"] == [] and empty["worker_active"] is False
-        with (Path(directory) / "allonsy" / "runner.lock").open("a") as worker:
-            fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            assert request("snapshot")["data"]["worker_active"] is True
+        if os.name != "nt":
+            import fcntl
+            with (Path(directory) / "allonsy" / "runner.lock").open("a") as worker:
+                fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert request("snapshot")["data"]["worker_active"] is True
         run_cli("queue", "add", "hHAziowW_Vg")
         first = request("snapshot")["data"]["jobs"][0]["job"]
         assert first["sources"] == ["hHAziowW_Vg"]
@@ -49,6 +51,33 @@ def main():
         assert not request("profile_remove", name="Music")["ok"]
         assert request("remove", id=second["id"])["ok"]
         assert len(request("snapshot")["data"]["jobs"]) == 1
+
+        rejected = request("enqueue_batch", sources=["https://example.com/first", " "], profile="Music")
+        assert not rejected["ok"]
+        assert len(request("snapshot")["data"]["jobs"]) == 1
+        batch = request("enqueue_batch", sources=[" https://example.com/first ", "https://example.com/second"], profile="Music")
+        assert batch["ok"]
+        jobs = [view["job"] for view in request("snapshot")["data"]["jobs"]][1:]
+        assert [job["id"] for job in jobs] == batch["data"]["ids"]
+        assert [job["sources"] for job in jobs] == [["https://example.com/first"], ["https://example.com/second"]]
+        assert all(job["options"]["audio_format"] == "opus" and job["status"] == "queued" for job in jobs)
+        run_cli("profile", "set", "Host profile", "--match-host", "MEDIA.example.com", "--container", "webm")
+        mapped = request("enqueue_batch", sources=["https://media.example.com/video", "https://other.example.com/video"])
+        assert mapped["ok"]
+        current = [view["job"] for view in request("snapshot")["data"]["jobs"]][-2:]
+        assert [job["options"]["container"] for job in current] == ["webm", None]
+        run_cli("profile", "set", "Path profile", "--match-url", "https://media.example.com/series/*", "--container", "mp4")
+        specific = request("enqueue_batch", sources=[
+            "https://media.example.com/series/one",
+            "https://media.example.com/other",
+            "https://media.example.com@other.example.com/series/one",
+            "https://media.example.com/series/%2e%2e/other",
+        ])
+        assert specific["ok"]
+        current = [view["job"] for view in request("snapshot")["data"]["jobs"]][-4:]
+        assert [job["options"]["container"] for job in current] == ["mp4", "webm", None, "webm"]
+        assert request("profile_remove", name="Path profile")["ok"]
+        assert request("profile_remove", name="Host profile")["ok"]
 
         name = " AAC settings "
         run_cli("profile", "set", name, "--audio", "aac")
@@ -74,7 +103,58 @@ def main():
         run_cli("subscription", "add", " Feed ", "https://example.com/feed")
         assert request("subscription_remove", name=" Feed ")["ok"]
         assert [sub["name"] for sub in request("snapshot")["data"]["subscriptions"]] == ["Videos"]
-        print("Desktop engine and CLI share queue, profiles, and subscriptions")
+        assert request("subscription_auto_check", enabled=True)["ok"]
+        assert request("snapshot")["data"]["auto_check_subscriptions"] is True
+
+        path = Path(directory) / "Imported résumé.mp4"
+        path.write_bytes(b"fixture")
+        run_cli("library", "import", str(path))
+        assert request("library_import", source=str(path))["ok"]
+        files = request("snapshot")["data"]["media"]
+        assert len(files) == 1
+        assert Path(files[0]["path"]).resolve() == path.resolve() and files[0]["job_id"] is None
+        assert request("library_tags", id=files[0]["id"], tags=" Coast, field notes, coast ")["ok"]
+        run_cli("library", "favorite", str(files[0]["id"]), "on")
+        updated = request("snapshot")["data"]["media"][0]
+        assert updated["favorite"] and updated["tags"] == ["Coast", "field notes"]
+        assert files[0]["path"] in run_cli("library", "list", "field notes")
+        run_cli("library", "note", str(files[0]["id"]), "Recorded at high tide.")
+        assert files[0]["path"] in run_cli("library", "list", "high tide")
+        exported = Path(directory) / "library.json"
+        assert request("library_export", output=str(exported))["ok"]
+        assert json.loads(exported.read_text(encoding="utf-8")) == json.loads(run_cli("library", "export"))
+        assert not request("library_export", output=str(exported))["ok"]
+        backup = Path(directory) / "backup.json"
+        archive_name = "archive-" + hashlib.sha256(b"Videos\0https://example.com/feed").hexdigest() + ".txt"
+        (Path(directory) / "allonsy" / archive_name).write_text("youtube example-media\n", encoding="utf-8")
+        run_cli("backup", "save", str(backup))
+        original = env["XDG_STATE_HOME"]
+        env["XDG_STATE_HOME"] = str(Path(directory) / "restored")
+        assert request("backup_restore", source=str(backup))["ok"]
+        restored_archive = Path(env["XDG_STATE_HOME"]) / "allonsy" / archive_name
+        assert restored_archive.read_text(encoding="utf-8") == "youtube example-media\n"
+        restored_archive.unlink()
+        assert request("backup_restore", source=str(backup))["ok"]
+        assert restored_archive.read_text(encoding="utf-8") == "youtube example-media\n"
+        restored = request("snapshot")["data"]
+        assert [profile["name"] for profile in restored["profiles"]] == ["Music"]
+        assert [source["name"] for source in restored["subscriptions"]] == ["Videos"]
+        assert restored["subscriptions"][0]["enabled"] is False
+        assert len(restored["media"]) == 1 and restored["media"][0]["tags"] == ["Coast", "field notes"]
+        assert restored["media"][0]["notes"] == "Recorded at high tide."
+        env["XDG_STATE_HOME"] = str(Path(directory) / "restore-with-existing-profile")
+        run_cli("profile", "set", "Music", "--before-download", sys.executable)
+        assert request("subscription_auto_check", enabled=True)["ok"]
+        assert request("backup_restore", source=str(backup))["ok"]
+        run_cli("subscription", "run")
+        assert not request("subscription_run", name="Videos")["ok"]
+        safe = request("snapshot")["data"]
+        assert safe["jobs"] == [] and safe["auto_check_subscriptions"] is True
+        assert safe["profiles"][0]["options"]["before_download"]
+        assert request("subscription_active", name="Videos", enabled=True)["ok"]
+        assert request("snapshot")["data"]["subscriptions"][0]["enabled"] is True
+        env["XDG_STATE_HOME"] = original
+        print("Desktop engine and CLI share queue, profiles, subscriptions, and library")
 
 
 if __name__ == "__main__":

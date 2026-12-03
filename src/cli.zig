@@ -20,7 +20,16 @@ const download_options_help =
     \\  --auto-subs               Also save automatically generated subtitles.
     \\  --thumbnail               Save the thumbnail alongside the media.
     \\  --info-json               Save the available video metadata as JSON.
-    \\  --section START-END       Download a time range (for example, 00:15-01:05).
+    \\  --section START-END       Download a time range. Repeat for multiple clips.
+    \\  --filename TEMPLATE       Customize the output filename, ending in .%(ext)s.
+    \\  --cookies-file FILE       Use a Netscape cookie jar.
+    \\  --cookies-from-browser BROWSER[:PROFILE]  Use cookies from a local browser.
+    \\  --header 'NAME: VALUE'    Set a request header. Repeat to add headers.
+    \\  --extractor-args ARGS     Pass yt-dlp extractor settings.
+    \\  --postprocessor-args ARGS  Pass yt-dlp postprocessing settings.
+    \\  --before-download FILE    Run a local executable before this job.
+    \\  --after-download FILE     Run a local executable after this job succeeds.
+    \\  --on-failure FILE         Run a local executable after a downloader failure.
     \\  --rate-limit RATE         Limit download speed (for example, 2M).
     \\
     \\Use --option=VALUE when a value begins with a dash.
@@ -50,6 +59,7 @@ pub const help = wordmark ++ "\n" ++ usage ++
     \\  library                       Browse and manage downloaded files.
     \\  profile                       Manage saved download settings.
     \\  subscription                  Check sources for new downloads.
+    \\  backup                        Save and restore profiles, subscriptions, and library.
     \\
     \\Run allonsy COMMAND --help for command usage.
     \\Pass -h or --help for help, or --version for the Allonsy version.
@@ -57,7 +67,7 @@ pub const help = wordmark ++ "\n" ++ usage ++
     \\
 ++ download_options_help;
 
-pub const version = "Allonsy 3.0.1\n";
+pub const version = "Allonsy 3.1.0\n";
 
 pub const DownloadRequest = struct {
     sources: []const []const u8,
@@ -71,12 +81,20 @@ pub const QueueAction = union(enum) {
     list,
     run: ?u64,
     retry: u64,
+    retry_failed,
+    pause: u64,
+    resume_job: u64,
+    cancel: u64,
     remove: u64,
     log: u64,
 };
 
 pub const LibraryAction = union(enum) {
     list: ?[]const u8,
+    export_json,
+    import_file: []const u8,
+    favorite: struct { id: u64, enabled: bool },
+    details: struct { id: u64, tags: ?[]const u8 = null, notes: ?[]const u8 = null },
     open: u64,
     reveal: u64,
     forget: u64,
@@ -85,7 +103,7 @@ pub const LibraryAction = union(enum) {
 
 pub const ProfileAction = union(enum) {
     list,
-    set: struct { name: []const u8, options: download.Options },
+    set: @import("state.zig").Profile,
     show: []const u8,
     remove: []const u8,
 };
@@ -95,6 +113,7 @@ pub const SubscriptionAction = union(enum) {
     add: struct { name: []const u8, url: []const u8, every_hours: u32, profile: ?[]const u8 },
     run: ?[]const u8,
     remove: []const u8,
+    active: struct { name: []const u8, enabled: bool },
 };
 
 pub const Action = union(enum) {
@@ -108,8 +127,11 @@ pub const Action = union(enum) {
     library: LibraryAction,
     profile: ProfileAction,
     subscription: SubscriptionAction,
+    backup: BackupAction,
     invalid: []const u8,
 };
+
+pub const BackupAction = union(enum) { save: []const u8, restore: []const u8 };
 
 const Operation = enum {
     download,
@@ -120,9 +142,18 @@ const Operation = enum {
     queue_add,
     queue_run,
     queue_retry,
+    queue_retry_failed,
+    queue_pause,
+    queue_resume,
+    queue_cancel,
     queue_remove,
     queue_log,
     library_list,
+    library_export,
+    library_import,
+    library_favorite,
+    library_tags,
+    library_note,
     library_open,
     library_reveal,
     library_forget,
@@ -135,6 +166,9 @@ const Operation = enum {
     subscription_add,
     subscription_run,
     subscription_remove,
+    subscription_active,
+    backup_save,
+    backup_restore,
 };
 
 const Arity = enum {
@@ -164,7 +198,7 @@ const FlagScope = enum {
     fn accepts(scope: FlagScope, flag: Flag) bool {
         return switch (scope) {
             .none => false,
-            .download => flag != .every,
+            .download => flag != .every and flag != .match_host and flag != .match_url,
             .profile => flag != .profile and flag != .every,
             .subscription => flag == .profile or flag == .every,
         };
@@ -196,11 +230,20 @@ const queue_commands = [_]Command{
     .{ .usage = "add [OPTIONS] SOURCE...", .operation = .queue_add, .arity = .one_or_more, .flags = .download },
     .{ .usage = "run [ID]", .operation = .queue_run, .arity = .optional },
     .{ .usage = "retry ID", .operation = .queue_retry, .arity = .one },
+    .{ .usage = "retry-failed", .operation = .queue_retry_failed, .arity = .none },
+    .{ .usage = "pause ID", .operation = .queue_pause, .arity = .one },
+    .{ .usage = "resume ID", .operation = .queue_resume, .arity = .one },
+    .{ .usage = "cancel ID", .operation = .queue_cancel, .arity = .one },
     .{ .usage = "remove ID", .operation = .queue_remove, .arity = .one },
     .{ .usage = "log ID", .operation = .queue_log, .arity = .one },
 };
 const library_commands = [_]Command{
     .{ .usage = "list [QUERY]", .operation = .library_list, .arity = .optional },
+    .{ .usage = "export", .operation = .library_export, .arity = .none },
+    .{ .usage = "import FILE", .operation = .library_import, .arity = .one },
+    .{ .usage = "favorite ID on|off", .operation = .library_favorite, .arity = .two },
+    .{ .usage = "tags ID TAGS", .operation = .library_tags, .arity = .two },
+    .{ .usage = "note ID TEXT", .operation = .library_note, .arity = .two },
     .{ .usage = "open ID", .operation = .library_open, .arity = .one },
     .{ .usage = "reveal ID", .operation = .library_reveal, .arity = .one },
     .{ .usage = "forget ID", .operation = .library_forget, .arity = .one },
@@ -208,7 +251,7 @@ const library_commands = [_]Command{
 };
 const profile_commands = [_]Command{
     .{ .usage = "list", .operation = .profile_list, .arity = .none },
-    .{ .usage = "set NAME [OPTIONS]", .operation = .profile_set, .arity = .one, .flags = .profile },
+    .{ .usage = "set NAME [--match-host HOST | --match-url PATTERN] [OPTIONS]", .operation = .profile_set, .arity = .one, .flags = .profile },
     .{ .usage = "show NAME", .operation = .profile_show, .arity = .one },
     .{ .usage = "remove NAME", .operation = .profile_remove, .arity = .one },
 };
@@ -217,6 +260,11 @@ const subscription_commands = [_]Command{
     .{ .usage = "add NAME URL [--every HOURS] [--profile NAME]", .operation = .subscription_add, .arity = .two, .flags = .subscription },
     .{ .usage = "run [NAME]", .operation = .subscription_run, .arity = .optional },
     .{ .usage = "remove NAME", .operation = .subscription_remove, .arity = .one },
+    .{ .usage = "active NAME on|off", .operation = .subscription_active, .arity = .two },
+};
+const backup_commands = [_]Command{
+    .{ .usage = "save FILE", .operation = .backup_save, .arity = .one },
+    .{ .usage = "restore FILE", .operation = .backup_restore, .arity = .one },
 };
 
 const Group = enum {
@@ -224,6 +272,7 @@ const Group = enum {
     library,
     profile,
     subscription,
+    backup,
 
     fn commands(group: Group) []const Command {
         return switch (group) {
@@ -231,6 +280,7 @@ const Group = enum {
             .library => &library_commands,
             .profile => &profile_commands,
             .subscription => &subscription_commands,
+            .backup => &backup_commands,
         };
     }
 
@@ -245,6 +295,7 @@ const Group = enum {
                 "Set replaces the settings for NAME. Select a saved profile with --profile on download or queue add.\n",
             .subscription => result ++ "\nThe default interval is 24 hours. Run with no name to check due subscriptions, or pass a name to check it now.\n",
             .library => result ++ "\nGive OUTPUT a file extension for conversion. Forget removes the library record and keeps the file.\n",
+            .backup => result ++ "\nRestore adds missing entries and keeps existing entries with the same name or path.\n",
         };
     }
 };
@@ -262,7 +313,18 @@ const Flag = enum {
     thumbnail,
     info_json,
     section,
+    filename,
+    cookies_file,
+    cookies_browser,
+    header,
+    extractor_args,
+    postprocessor_args,
+    before_download,
+    after_download,
+    on_failure,
     rate_limit,
+    match_host,
+    match_url,
     every,
 
     fn requiresValue(flag: Flag) bool {
@@ -287,6 +349,17 @@ const flags = std.StaticStringMap(Flag).initComptime(.{
     .{ "--thumbnail", .thumbnail },
     .{ "--info-json", .info_json },
     .{ "--section", .section },
+    .{ "--filename", .filename },
+    .{ "--cookies-file", .cookies_file },
+    .{ "--cookies-from-browser", .cookies_browser },
+    .{ "--header", .header },
+    .{ "--extractor-args", .extractor_args },
+    .{ "--postprocessor-args", .postprocessor_args },
+    .{ "--before-download", .before_download },
+    .{ "--after-download", .after_download },
+    .{ "--on-failure", .on_failure },
+    .{ "--match-host", .match_host },
+    .{ "--match-url", .match_url },
     .{ "--rate-limit", .rate_limit },
     .{ "--every", .every },
 });
@@ -329,7 +402,10 @@ fn parseCommand(
     var operands: std.ArrayList([]const u8) = .empty;
     defer operands.deinit(allocator);
     var options: download.Options = .{};
+    var sections: std.ArrayList([]const u8) = .empty;
+    var headers: std.ArrayList([]const u8) = .empty;
     var profile: ?[]const u8 = null;
+    var match: ProfileMatch = .{};
     var every_hours: u32 = 24;
     var parse_options = true;
 
@@ -383,7 +459,18 @@ fn parseCommand(
             .auto_subs => options.auto_subs = true,
             .thumbnail => options.thumbnail = true,
             .info_json => options.info_json = true,
-            .section => options.section = if (value[0] == '*') value else try std.fmt.allocPrint(allocator, "*{s}", .{value}),
+            .section => try sections.append(allocator, if (value[0] == '*') value else try std.fmt.allocPrint(allocator, "*{s}", .{value})),
+            .filename => options.filename = value,
+            .cookies_file => options.cookies_file = value,
+            .cookies_browser => options.cookies_browser = value,
+            .header => try headers.append(allocator, value),
+            .extractor_args => options.extractor_args = value,
+            .postprocessor_args => options.postprocessor_args = value,
+            .before_download => options.before_download = value,
+            .after_download => options.after_download = value,
+            .on_failure => options.on_failure = value,
+            .match_host => match.host = value,
+            .match_url => match.url = value,
             .rate_limit => options.rate_limit = value,
             .every => {
                 const hours = parsePositiveInt(value) catch return .{ .invalid = "--every requires a positive number of hours" };
@@ -392,20 +479,26 @@ fn parseCommand(
         }
     }
 
+    if (sections.items.len == 1) options.section = sections.items[0] else options.sections = sections.items;
+    options.headers = headers.items;
+
     if (!command.arity.accepts(operands.items.len)) {
         if (group) |tag| {
             return .{ .invalid = try std.fmt.allocPrint(allocator, "expected: allonsy {s} {s}", .{ @tagName(tag), command.usage }) };
         }
         return .{ .invalid = try std.fmt.allocPrint(allocator, "expected: allonsy {s}", .{command.usage}) };
     }
-    for (operands.items) |operand| {
+    for (operands.items, 0..) |operand, index_of_operand| {
+        if (index_of_operand == 1 and (command.operation == .library_tags or command.operation == .library_note)) continue;
         if (operand.len == 0) return .{ .invalid = "pass a nonempty value for each argument" };
     }
-    return makeAction(allocator, command.operation, &operands, options, profile, every_hours) catch |err| switch (err) {
+    return makeAction(allocator, command.operation, &operands, options, profile, match, every_hours) catch |err| switch (err) {
         error.InvalidNumber => .{ .invalid = "ID must be a positive integer" },
         error.OutOfMemory => return err,
     };
 }
+
+const ProfileMatch = struct { host: ?[]const u8 = null, url: ?[]const u8 = null };
 
 fn makeAction(
     allocator: std.mem.Allocator,
@@ -413,6 +506,7 @@ fn makeAction(
     operands: *std.ArrayList([]const u8),
     options: download.Options,
     profile: ?[]const u8,
+    match: ProfileMatch,
     every_hours: u32,
 ) !Action {
     const args = operands.items;
@@ -425,15 +519,27 @@ fn makeAction(
         .queue_add => .{ .queue = .{ .add = .{ .sources = try operands.toOwnedSlice(allocator), .options = options, .profile = profile } } },
         .queue_run => .{ .queue = .{ .run = if (args.len == 0) null else try parsePositiveInt(args[0]) } },
         .queue_retry => .{ .queue = .{ .retry = try parsePositiveInt(args[0]) } },
+        .queue_retry_failed => .{ .queue = .retry_failed },
+        .queue_pause => .{ .queue = .{ .pause = try parsePositiveInt(args[0]) } },
+        .queue_resume => .{ .queue = .{ .resume_job = try parsePositiveInt(args[0]) } },
+        .queue_cancel => .{ .queue = .{ .cancel = try parsePositiveInt(args[0]) } },
         .queue_remove => .{ .queue = .{ .remove = try parsePositiveInt(args[0]) } },
         .queue_log => .{ .queue = .{ .log = try parsePositiveInt(args[0]) } },
         .library_list => .{ .library = .{ .list = if (args.len == 0) null else args[0] } },
+        .library_export => .{ .library = .export_json },
+        .library_import => .{ .library = .{ .import_file = args[0] } },
+        .library_favorite => .{ .library = .{ .favorite = .{
+            .id = try parsePositiveInt(args[0]),
+            .enabled = if (std.mem.eql(u8, args[1], "on")) true else if (std.mem.eql(u8, args[1], "off")) false else return .{ .invalid = "favorite expects on or off" },
+        } } },
+        .library_tags => .{ .library = .{ .details = .{ .id = try parsePositiveInt(args[0]), .tags = args[1] } } },
+        .library_note => .{ .library = .{ .details = .{ .id = try parsePositiveInt(args[0]), .notes = args[1] } } },
         .library_open => .{ .library = .{ .open = try parsePositiveInt(args[0]) } },
         .library_reveal => .{ .library = .{ .reveal = try parsePositiveInt(args[0]) } },
         .library_forget => .{ .library = .{ .forget = try parsePositiveInt(args[0]) } },
         .library_convert => .{ .library = .{ .convert = .{ .id = try parsePositiveInt(args[0]), .output = args[1] } } },
         .profile_list => .{ .profile = .list },
-        .profile_set => .{ .profile = .{ .set = .{ .name = args[0], .options = options } } },
+        .profile_set => .{ .profile = .{ .set = .{ .name = args[0], .options = options, .match_host = match.host, .match_url = match.url } } },
         .profile_show => .{ .profile = .{ .show = args[0] } },
         .profile_remove => .{ .profile = .{ .remove = args[0] } },
         .subscription_list => .{ .subscription = .list },
@@ -445,6 +551,12 @@ fn makeAction(
         } } },
         .subscription_run => .{ .subscription = .{ .run = if (args.len == 0) null else args[0] } },
         .subscription_remove => .{ .subscription = .{ .remove = args[0] } },
+        .subscription_active => .{ .subscription = .{ .active = .{
+            .name = args[0],
+            .enabled = if (std.mem.eql(u8, args[1], "on")) true else if (std.mem.eql(u8, args[1], "off")) false else return .{ .invalid = "active expects on or off" },
+        } } },
+        .backup_save => .{ .backup = .{ .save = args[0] } },
+        .backup_restore => .{ .backup = .{ .restore = args[0] } },
     };
 }
 

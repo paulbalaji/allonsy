@@ -3,11 +3,15 @@ const builtin = @import("builtin");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{
-        .default_target = if (builtin.os.tag == .macos) .{
-            // Build against the bundled SDK rather than the build machine's OS version.
-            .os_tag = .macos,
-            .os_version_min = .{ .semver = .{ .major = 11, .minor = 0, .patch = 0 } },
-        } else .{},
+        .default_target = switch (builtin.os.tag) {
+            .macos => .{
+                // Build against the bundled SDK rather than the build machine's OS version.
+                .os_tag = .macos,
+                .os_version_min = .{ .semver = .{ .major = 11, .minor = 0, .patch = 0 } },
+            },
+            .windows => .{ .abi = .gnu },
+            else => .{},
+        },
     });
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

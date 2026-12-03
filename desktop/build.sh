@@ -1,15 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $(uname -s) != Darwin ]]; then
-  echo 'The desktop app requires macOS.' >&2
-  exit 1
-fi
-
 cd -- "$(dirname -- "$0")/.."
 mkdir -p zig-out
 stage=$(mktemp -d "$PWD/zig-out/.desktop.XXXXXX")
 trap 'rm -r -- "$stage"' EXIT
+
+if [[ $(uname -s) == Linux ]]; then
+  if ! pkg-config --atleast-version=2.40 webkit2gtk-4.1; then
+    echo 'Install the WebKitGTK 4.1 development files (2.40 or later).' >&2
+    exit 1
+  fi
+  bundle="$stage/Allonsy"
+  mkdir -p "$bundle/resources"
+  zig build-exe src/desktop.zig -lc -O ReleaseSafe -femit-bin="$bundle/allonsy-engine"
+  # pkg-config emits individual compiler and linker arguments.
+  # shellcheck disable=SC2046
+  cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags webkit2gtk-4.1) \
+    desktop/host-linux.c -o "$bundle/Allonsy" $(pkg-config --libs webkit2gtk-4.1)
+  install -m 644 desktop/index.html desktop/app.css desktop/app.js desktop/assets/* "$bundle/resources"
+  if [[ -e zig-out/Allonsy ]]; then mv zig-out/Allonsy "$stage/previous"; fi
+  if ! mv "$bundle" zig-out/Allonsy; then
+    if [[ -e "$stage/previous" ]]; then mv "$stage/previous" zig-out/Allonsy; fi
+    exit 1
+  fi
+  printf 'Built %s\n' "$PWD/zig-out/Allonsy/Allonsy"
+  exit 0
+fi
+
+if [[ $(uname -s) != Darwin ]]; then
+  echo 'The desktop app requires macOS or Linux with WebKitGTK.' >&2
+  exit 1
+fi
+
 bundle="$stage/Allonsy.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 

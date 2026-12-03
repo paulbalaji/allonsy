@@ -1,5 +1,113 @@
 import { test, expect, jobView } from "./desktop.fixture.js";
 
+test("pauses an active attempt and resumes the same queued download", async ({ page, desktop }) => {
+  const view = jobView(18, "https://media.example.test/transfer");
+  view.job.status = "running";
+  view.job.attempt = 2;
+  view.progress = 45;
+  desktop.state.jobs = [view];
+  desktop.state.worker_active = true;
+  desktop.handlers.set("pause", () => { view.job.interruption = "pause"; });
+  desktop.handlers.set("resume_job", () => {
+    view.job.status = "running";
+    view.job.attempt++;
+    desktop.state.worker_active = true;
+  });
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  expect(desktop.calls.at(-1)).toMatchObject({ op: "pause", id: 18, attempt: 2 });
+  await expect(page.getByText("Pausing…")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
+  view.job.status = "paused";
+  view.job.interruption = null;
+  desktop.state.worker_active = false;
+  await page.getByRole("button", { name: "Resume" }).click();
+  expect(desktop.calls.at(-1)).toMatchObject({ op: "resume_job", id: 18 });
+  await expect(page.getByText("Running · 45%")).toBeVisible();
+});
+
+test("previews pasted and dropped links before adding a batch to the queue", async ({ page, desktop }) => {
+  const first = "https://media.example.test/one";
+  const second = "https://media.example.test/two";
+  desktop.handlers.set("paste_links", () => `${first}\n${first}\n${second}`);
+  desktop.handlers.set("enqueue_batch", ({ sources }) => {
+    desktop.state.jobs = sources.map((source, index) => jobView(index + 1, source));
+    return { ids: [1, 2] };
+  });
+
+  await expect(page.getByText("Clipboard available", { exact: false })).toBeVisible();
+  expect(desktop.calls).toEqual([]);
+  await page.getByRole("button", { name: "Paste links" }).click();
+  await expect(page.getByText("2 links ready to queue")).toBeVisible();
+  await expect(page.locator("#pending-links li span")).toHaveText([first, second]);
+  await expect(page.getByRole("button", { name: "Inspect formats" })).toBeDisabled();
+  expect(desktop.calls.map(call => call.op)).toEqual(["paste_links"]);
+
+  const navigation = page.getByRole("button", { name: "Downloads", exact: true });
+  await navigation.focus();
+  await navigation.evaluate((target, link) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", link);
+    target.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  }, second);
+  await expect(page.getByLabel("Source", { exact: true })).toHaveValue(second);
+  await expect(page.locator("#link-review")).toBeHidden();
+  expect(desktop.calls.map(call => call.op)).toEqual(["paste_links"]);
+
+  const dataTransfer = await page.evaluateHandle(({ first, second }) => {
+    const data = new DataTransfer();
+    data.setData("text/uri-list", `# comment\r\n${second}\r\n${first}`);
+    return data;
+  }, { first, second });
+  const downloads = page.locator("#downloads");
+  await downloads.dispatchEvent("dragenter", { dataTransfer });
+  await expect(page.locator("#composer")).toHaveClass(/accepting-drop/);
+  await downloads.dispatchEvent("drop", { dataTransfer });
+  await expect(page.locator("#composer")).not.toHaveClass(/accepting-drop/);
+  await expect(page.locator("#pending-links li span")).toHaveText([second, first]);
+  await page.locator("#composer [type=submit]").click();
+  await expect(page.locator("#jobs .queue-row")).toHaveCount(2);
+  expect(desktop.calls.at(-1)).toMatchObject({ op: "enqueue_batch", sources: [second, first] });
+});
+
+test("queues only the selected playlist positions", async ({ page, desktop }) => {
+  const source = "https://media.example.test/playlist";
+  desktop.handlers.set("inspect_playlist", () => [{ index: 1, title: "First" }, { index: 3, title: "Third" }]);
+  desktop.handlers.set("enqueue", () => ({ id: 1 }));
+  await page.getByLabel("Source", { exact: true }).fill(source);
+  await page.getByRole("button", { name: "Choose playlist items" }).click();
+  await page.getByRole("checkbox", { name: "3. Third" }).check();
+  await page.getByRole("button", { name: "Use selection" }).click();
+  await expect(page.getByText("1 playlist entry selected")).toBeVisible();
+  await page.locator("#composer [type=submit]").click();
+  await expect.poll(() => desktop.calls.at(-1)).toMatchObject({
+    op: "enqueue", source, options: { playlist: true, playlist_items: "3" },
+  });
+});
+
+test("selects multiple clip ranges with keyboard controls", async ({ page, desktop }) => {
+  const source = "https://media.example.test/chapters";
+  desktop.handlers.set("inspect", () => ({ title: "Chapter selections", duration: 45, formats: [] }));
+  desktop.handlers.set("enqueue", () => ({ id: 1 }));
+  await page.getByLabel("Source", { exact: true }).fill(source);
+  await page.getByRole("button", { name: "Inspect formats" }).click();
+  await page.getByRole("button", { name: "Choose clips" }).click();
+  const start = page.locator("#clip-start");
+  const end = page.locator("#clip-end");
+  await end.press("Home");
+  await end.press("ArrowRight");
+  await page.getByRole("button", { name: "Add range" }).click();
+  await start.press("ArrowRight");
+  await start.press("ArrowRight");
+  await end.press("End");
+  await page.getByRole("button", { name: "Add range" }).click();
+  await page.getByRole("button", { name: "Use clips" }).click();
+  await expect(page.locator("#composer").getByRole("textbox", { name: /Clip ranges/ })).toHaveValue("00:00-00:02\n00:02-00:45");
+  await page.locator("#composer [type=submit]").click();
+  await expect.poll(() => desktop.calls.at(-1)).toMatchObject({
+    op: "enqueue", source, options: { sections: ["*00:00-00:02", "*00:02-00:45"] },
+  });
+});
+
 test("queues inspected video with an audio profile, recovers failure, and finds the file", async ({ page, desktop }) => {
   const { state, handlers, calls } = desktop;
   const source = "https://media.example.test/field-recording";
@@ -67,8 +175,8 @@ test("queues inspected video with an audio profile, recovers failure, and finds 
   await expect(queue.getByText("Queued", { exact: true })).toBeVisible();
   await expect(page.getByLabel("Source", { exact: true })).toHaveValue("");
   expect(calls).toEqual([
-    { op: "inspect", source },
-    { op: "inspect", source },
+    { op: "inspect", source, profile: "Listening" },
+    { op: "inspect", source, profile: "Listening" },
     {
       op: "enqueue", source, profile: "Listening", disable_audio_extraction: true,
       options: expect.objectContaining({ format: "137+bestaudio/137" }),
@@ -324,5 +432,26 @@ test("adds, checks, and removes a subscription", async ({ page, desktop }) => {
     { op: "subscription_run", name: "Weekly picks" },
     { op: "subscription_run" },
     { op: "subscription_remove", name: "Weekly picks" },
+  ]);
+});
+
+test("requires enabling checks for a restored subscription", async ({ page, desktop }) => {
+  const subscription = { name: "Restored feed", source: "https://media.example.test/feed", every_hours: 12, next_due: 0, enabled: false };
+  desktop.state.auto_check_subscriptions = true;
+  desktop.state.subscriptions = [subscription];
+  desktop.handlers.set("subscription_active", ({ enabled }) => {
+    subscription.enabled = enabled;
+    subscription.next_due = 2_000_000_000;
+  });
+  desktop.handlers.set("subscription_run", () => {});
+  await page.getByRole("button", { name: "Subscriptions" }).click();
+  await expect(page.getByRole("button", { name: "Check now", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Check due sources", exact: true })).toBeDisabled();
+  expect(desktop.calls).toEqual([]);
+  await page.getByRole("button", { name: "Enable checks", exact: true }).click();
+  await page.getByRole("button", { name: "Check now", exact: true }).click();
+  expect(desktop.calls).toEqual([
+    { op: "subscription_active", name: subscription.name, enabled: true },
+    { op: "subscription_run", name: subscription.name },
   ]);
 });

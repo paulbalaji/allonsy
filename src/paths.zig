@@ -1,30 +1,38 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
 const path = std.fs.path;
 
 pub fn homeDirectory(allocator: Allocator, env: *const std.process.EnvMap) ![]const u8 {
     if (env.get("HOME")) |home| return home;
+    if (builtin.os.tag == .windows) return env.get("USERPROFILE") orelse error.HomeNotFound;
     const account = std.c.getpwuid(std.posix.getuid()) orelse return error.HomeNotFound;
     return allocator.dupe(u8, std.mem.span(account.dir orelse return error.HomeNotFound));
 }
 
 pub fn destination(allocator: Allocator, home: []const u8, requested: ?[]const u8) ![]const u8 {
-    const output = requested orelse try path.join(allocator, &.{ home, "Movies" });
+    const output = requested orelse try path.join(allocator, &.{ home, if (builtin.os.tag == .windows) "Videos" else "Movies" });
     return absolute(allocator, home, output);
 }
 
 pub fn absolute(allocator: Allocator, home: []const u8, requested: []const u8) ![]const u8 {
     const expanded = try expandHome(allocator, home, requested);
+    if (builtin.os.tag == .windows) {
+        const cwd = try std.process.getCwdAlloc(allocator);
+        defer allocator.free(cwd);
+        return path.resolve(allocator, &.{ cwd, expanded });
+    }
     const base = if (path.isAbsolute(expanded)) "/" else try std.process.getCwdAlloc(allocator);
     return resolve(allocator, base, expanded, 0);
 }
 
 fn expandHome(allocator: Allocator, home: []const u8, requested: []const u8) ![]const u8 {
     if (!std.mem.startsWith(u8, requested, "~")) return requested;
-    const slash = std.mem.indexOfScalar(u8, requested, '/') orelse requested.len;
+    const slash = std.mem.indexOfAny(u8, requested, if (builtin.os.tag == .windows) "/\\" else "/") orelse requested.len;
     const user = requested[1..slash];
     const directory = if (user.len == 0) home else blk: {
+        if (builtin.os.tag == .windows) return error.UnknownUser;
         const username = try allocator.dupeZ(u8, user);
         const account = std.c.getpwnam(username) orelse return error.UnknownUser;
         break :blk std.mem.span(account.dir orelse return error.HomeNotFound);

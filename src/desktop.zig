@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const download = @import("download.zig");
 const paths = @import("paths.zig");
 const state = @import("state.zig");
@@ -8,9 +9,15 @@ const Request = struct {
     op: enum {
         snapshot,
         inspect,
+        inspect_playlist,
         enqueue,
+        enqueue_batch,
         run,
         retry,
+        retry_failed,
+        pause,
+        resume_job,
+        cancel,
         remove,
         log,
         open,
@@ -20,11 +27,28 @@ const Request = struct {
         subscription_add,
         subscription_remove,
         subscription_run,
+        subscription_auto_check,
+        subscription_active,
+        convert,
+        library_import,
+        library_export,
+        library_favorite,
+        library_tags,
+        backup_save,
+        backup_restore,
     },
     id: ?u64 = null,
+    attempt: ?u64 = null,
     source: ?[]const u8 = null,
+    output: ?[]const u8 = null,
+    tags: []const u8 = "",
+    notes: ?[]const u8 = null,
+    enabled: bool = false,
+    sources: []const []const u8 = &.{},
     name: ?[]const u8 = null,
     profile: ?[]const u8 = null,
+    match_host: ?[]const u8 = null,
+    match_url: ?[]const u8 = null,
     every_hours: u32 = 24,
     options: download.Options = .{},
     disable_audio_extraction: bool = false,
@@ -42,6 +66,7 @@ const Format = struct {
 
 const MediaInfo = struct {
     title: ?[]const u8 = null,
+    duration: ?f64 = null,
     formats: []Format = &.{},
     entries: []const ?MediaInfo = &.{},
 };
@@ -57,10 +82,17 @@ pub fn main() void {
         const details = std.mem.trim(u8, messages.written(), " \r\n\t");
         const message = if (details.len > 0 and std.unicode.utf8ValidateSlice(details)) details else switch (err) {
             error.MissingSource => "Enter a video URL or YouTube video ID.",
+            error.InvalidBatch => "Paste or drop between 1 and 100 links.",
+            error.InvalidFilenameTemplate => "Enter a filename template ending in .%(ext)s. Set the folder separately.",
+            error.MissingClipInTemplate => "Include %(section_start)s or %(section_end)s in a filename template for multiple clips.",
+            error.MultipleCookieSources => "Choose either a cookie file or a browser profile.",
+            error.InvalidRequestHeader => "Enter one HTTP header per line in Name: Value format.",
             error.MissingName => "Enter a name.",
+            error.MissingOutput => "Choose an output file.",
             error.MissingId => "Select an item first.",
             error.InvalidInterval => "Enter an interval of at least one hour.",
             error.NoFormats => "No downloadable formats were found for this source.",
+            error.EmptyPlaylist => "No playlist entries were found for this source.",
             error.JobFailed => "A job failed. Open its log for details.",
             error.OperationFailed => "The operation failed.",
             else => @errorName(err),
@@ -86,7 +118,19 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
 
     switch (request.op) {
         .snapshot => try snapshot(app, output),
-        .inspect => try inspect(app, try required(request.source, error.MissingSource), output),
+        .inspect, .inspect_playlist => {
+            const source = try required(request.source, error.MissingSource);
+            var options = try app.inspectionOptions(source, request.profile, request.options);
+            options.inspection = if (request.op == .inspect_playlist) .playlist else .details;
+            const programs = try download.findPrograms(app.allocator, app.env, app.home, app.stderr);
+            const result = try download.inspect(app.allocator, app.env, programs, source, options);
+            try checkInspection(app, result);
+            if (request.op == .inspect_playlist) {
+                try writePlaylist(app.allocator, result.stdout, output);
+            } else {
+                try writeFormats(app.allocator, result.stdout, output);
+            }
+        },
         .enqueue => {
             const id = try app.enqueue(.{
                 .sources = &.{try required(request.source, error.MissingSource)},
@@ -95,6 +139,20 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
                 .disable_audio_extraction = request.disable_audio_extraction,
             });
             try respond(output, .{ .id = id });
+        },
+        .enqueue_batch => {
+            if (request.sources.len == 0 or request.sources.len > 100) return error.InvalidBatch;
+            const sources = try allocator.alloc([]const u8, request.sources.len);
+            for (request.sources, sources) |source, *selected| {
+                selected.* = try required(source, error.MissingSource);
+            }
+            const ids = try app.enqueueSeparately(.{
+                .sources = sources,
+                .options = request.options,
+                .profile = request.profile,
+                .disable_audio_extraction = request.disable_audio_extraction,
+            });
+            try respond(output, .{ .ids = ids });
         },
         .log => try respond(output, try readLog(app, request.id orelse return error.MissingId, 24 * 1024)),
         else => {
@@ -112,12 +170,38 @@ fn act(app: App, request: Request) !void {
             try checkStatus(try app.queue(.{ .retry = id }));
             if (try app.runQueue(id) != 0) return error.JobFailed;
         },
+        .retry_failed => try checkStatus(try app.queue(.retry_failed)),
+        .pause, .cancel => try app.interruptJob(request.id orelse return error.MissingId, request.attempt, if (request.op == .pause) .pause else .cancel),
+        .resume_job => {
+            const id = request.id orelse return error.MissingId;
+            try checkStatus(try app.queue(.{ .resume_job = id }));
+            if (try app.runQueue(id) != 0) return error.JobFailed;
+        },
         .remove => try checkStatus(try app.queue(.{ .remove = request.id orelse return error.MissingId })),
         .open => try checkStatus(try app.library(.{ .open = request.id orelse return error.MissingId })),
         .reveal => try checkStatus(try app.library(.{ .reveal = request.id orelse return error.MissingId })),
+        .convert => try checkStatus(try app.library(.{ .convert = .{
+            .id = request.id orelse return error.MissingId,
+            .output = try required(request.output, error.MissingOutput),
+        } })),
+        .library_import => try checkStatus(try app.library(.{ .import_file = try required(request.source, error.MissingSource) })),
+        .library_export => try app.exportLibrary(try required(request.output, error.MissingOutput)),
+        .backup_save => try checkStatus(try app.backup(.{ .save = try required(request.output, error.MissingOutput) })),
+        .backup_restore => try checkStatus(try app.backup(.{ .restore = try required(request.source, error.MissingSource) })),
+        .library_favorite => try checkStatus(try app.library(.{ .favorite = .{
+            .id = request.id orelse return error.MissingId,
+            .enabled = request.enabled,
+        } })),
+        .library_tags => try checkStatus(try app.library(.{ .details = .{
+            .id = request.id orelse return error.MissingId,
+            .tags = request.tags,
+            .notes = request.notes,
+        } })),
         .profile_save => try checkStatus(try app.profile(.{ .set = .{
             .name = request.name orelse return error.MissingName,
             .options = request.options,
+            .match_host = request.match_host,
+            .match_url = request.match_url,
         } })),
         .profile_remove => try checkStatus(try app.profile(.{ .remove = request.name orelse return error.MissingName })),
         .subscription_add => {
@@ -131,6 +215,11 @@ fn act(app: App, request: Request) !void {
         },
         .subscription_remove => try checkStatus(try app.subscription(.{ .remove = request.name orelse return error.MissingName })),
         .subscription_run => if (try app.subscription(.{ .run = request.name }) != 0) return error.JobFailed,
+        .subscription_auto_check => try app.setAutomaticChecks(request.enabled),
+        .subscription_active => try checkStatus(try app.subscription(.{ .active = .{
+            .name = request.name orelse return error.MissingName,
+            .enabled = request.enabled,
+        } })),
         else => unreachable,
     }
 }
@@ -162,28 +251,54 @@ fn snapshot(app: App, output: *std.Io.Writer) !void {
         runner.close();
         break :check_worker false;
     };
-    const JobView = struct { job: state.Job, progress: ?f64 };
+    const JobView = struct { job: state.Job, progress: ?f64, playlist_position: ?PlaylistPosition };
     const jobs = try app.allocator.alloc(JobView, data.jobs.items.len);
     for (jobs, data.jobs.items) |*view, job| {
+        const log = if (job.status == .running) try readLog(app, job.id, 16 * 1024) else "";
         view.* = .{
             .job = job,
-            .progress = if (job.status == .running) findProgress(try readLog(app, job.id, 4096)) else null,
+            .progress = findProgress(log),
+            .playlist_position = findPlaylistPosition(log),
         };
     }
     try respond(output, .{
         .jobs = jobs,
         .profiles = data.profiles.items,
         .subscriptions = data.subscriptions.items,
+        .auto_check_subscriptions = data.auto_check_subscriptions,
         .media = data.media.items,
         .worker_active = worker_active,
+        .platform = @tagName(builtin.os.tag),
         .home = try paths.absolute(app.allocator, app.home, app.home),
         .destination = try paths.destination(app.allocator, app.home, null),
     });
 }
 
-fn inspect(app: App, source: []const u8, output: *std.Io.Writer) !void {
-    const programs = try download.findPrograms(app.allocator, app.env, app.home, app.stderr);
-    const result = try download.inspectFormats(app.allocator, app.env, programs, source);
+fn writeFormats(allocator: std.mem.Allocator, json: []const u8, output: *std.Io.Writer) !void {
+    const media = try std.json.parseFromSliceLeaky(MediaInfo, allocator, json, .{ .ignore_unknown_fields = true });
+    const playable = playableMedia(media) orelse return error.NoFormats;
+    try respond(output, .{ .title = playable.title, .duration = playable.duration, .formats = playable.formats });
+}
+
+fn writePlaylist(allocator: std.mem.Allocator, json_lines: []const u8, output: *std.Io.Writer) !void {
+    const Entry = struct { playlist_index: ?u32 = null, title: ?[]const u8 = null };
+    const View = struct { index: u32, title: ?[]const u8 };
+    var entries: std.ArrayList(View) = .empty;
+    var lines = std.mem.tokenizeAny(u8, json_lines, "\r\n");
+    while (lines.next()) |line| {
+        const entry = std.json.parseFromSliceLeaky(Entry, allocator, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        const index = entry.playlist_index orelse continue;
+        if (index == 0) continue;
+        try entries.append(allocator, .{ .index = index, .title = entry.title });
+    }
+    if (entries.items.len == 0) return error.EmptyPlaylist;
+    try respond(output, entries.items);
+}
+
+fn checkInspection(app: App, result: std.process.Child.RunResult) !void {
     switch (result.term) {
         .Exited => |code| if (code != 0) {
             try app.stderr.writeAll(result.stderr);
@@ -191,9 +306,6 @@ fn inspect(app: App, source: []const u8, output: *std.Io.Writer) !void {
         },
         else => return error.OperationFailed,
     }
-    const media = try std.json.parseFromSliceLeaky(MediaInfo, app.allocator, result.stdout, .{ .ignore_unknown_fields = true });
-    const playable = playableMedia(media) orelse return error.NoFormats;
-    try respond(output, .{ .title = playable.title, .formats = playable.formats });
 }
 
 fn playableMedia(media: MediaInfo) ?MediaInfo {
@@ -203,7 +315,7 @@ fn playableMedia(media: MediaInfo) ?MediaInfo {
         media.formats[count] = format;
         count += 1;
     }
-    if (count > 0) return .{ .title = media.title, .formats = media.formats[0..count] };
+    if (count > 0) return .{ .title = media.title, .duration = media.duration, .formats = media.formats[0..count] };
     for (media.entries) |entry| if (entry) |item| {
         if (playableMedia(item)) |playable| return playable;
     };
@@ -240,21 +352,42 @@ fn findProgress(log: []const u8) ?f64 {
     return null;
 }
 
+const PlaylistPosition = struct { item: u32, total: u32 };
+
+fn findPlaylistPosition(log: []const u8) ?PlaylistPosition {
+    var lines = std.mem.splitBackwardsScalar(u8, log, '\n');
+    const prefix = "[download] Downloading item ";
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "Job #")) return null;
+        if (!std.mem.startsWith(u8, line, prefix)) continue;
+        const payload = std.mem.trimEnd(u8, line[prefix.len..], " \r");
+        const separator = std.mem.indexOf(u8, payload, " of ") orelse continue;
+        const item = std.fmt.parseInt(u32, payload[0..separator], 10) catch continue;
+        const total = std.fmt.parseInt(u32, payload[separator + 4 ..], 10) catch continue;
+        if (item != 0 and item <= total) return .{ .item = item, .total = total };
+    }
+    return null;
+}
+
 test "progress uses the current attempt and ignores unrelated lines" {
     try std.testing.expectEqual(@as(?f64, 42.5), findProgress("Job #3\n[download]  42.5% of 10 MiB\n[download] Destination: test%file.mkv\n"));
     try std.testing.expectEqual(@as(?f64, null), findProgress("[download] 100% of 10 MiB\n\nJob #3\n"));
+    const playlist = "Job #3\n[download] Downloading item 1 of 3\n[download] Downloading item 2 of 3\n[download] 42.5% of 1MiB\n";
+    try std.testing.expectEqual(@as(?PlaylistPosition, .{ .item = 2, .total = 3 }), findPlaylistPosition(playlist));
+    try std.testing.expectEqual(@as(?PlaylistPosition, null), findPlaylistPosition("[download] Downloading item 2 of 3\n\nJob #3\n"));
 }
 
 test "format inspection skips storyboards and retains media with unknown codecs" {
     const parsed = try std.json.parseFromSlice(MediaInfo, std.testing.allocator,
         \\{"entries":[null,
         \\  {"formats":[{"format_id":"sb1","vcodec":"none","acodec":"none"}]},
-        \\  {"title":"Clip","formats":[{"format_id":"sb0","vcodec":"none","acodec":"none"},
+        \\  {"title":"Clip","duration":42.5,"formats":[{"format_id":"sb0","vcodec":"none","acodec":"none"},
         \\  {"format_id":"137","vcodec":"avc1","acodec":"none"},{"format_id":"source"}]}]}
     , .{});
     defer parsed.deinit();
     const media = playableMedia(parsed.value).?;
     try std.testing.expectEqualStrings("Clip", media.title.?);
+    try std.testing.expectEqual(@as(?f64, 42.5), media.duration);
     try std.testing.expectEqual(@as(usize, 2), media.formats.len);
     try std.testing.expectEqualStrings("137", media.formats[0].format_id);
     try std.testing.expectEqualStrings("source", media.formats[1].format_id);

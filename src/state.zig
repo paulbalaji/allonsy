@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const download = @import("download.zig");
 
 const schema_version = 1;
@@ -6,7 +7,7 @@ const state_file = "state.json";
 const state_lock = "state.lock";
 const runner_lock = "runner.lock";
 
-pub const Status = enum { queued, running, complete, failed };
+pub const Status = enum { queued, running, complete, failed, paused, cancelled };
 
 pub const Job = struct {
     id: u64,
@@ -14,11 +15,15 @@ pub const Job = struct {
     options: download.Options,
     status: Status = .queued,
     exit_code: ?u8 = null,
+    attempt: u64 = 0,
+    interruption: ?download.Interruption = null,
 };
 
 pub const Profile = struct {
     name: []const u8,
     options: download.Options,
+    match_host: ?[]const u8 = null,
+    match_url: ?[]const u8 = null,
 };
 
 pub const Subscription = struct {
@@ -27,12 +32,17 @@ pub const Subscription = struct {
     every_hours: u32 = 24,
     profile: ?[]const u8 = null,
     next_due: i64 = 0,
+    enabled: bool = true,
 };
 
 pub const Media = struct {
     id: u64,
     path: []const u8,
-    job_id: u64,
+    job_id: ?u64 = null,
+    favorite: bool = false,
+    tags: []const []const u8 = &.{},
+    notes: ?[]const u8 = null,
+    bytes: ?u64 = null,
 };
 
 pub const State = struct {
@@ -40,6 +50,7 @@ pub const State = struct {
     jobs: std.ArrayListUnmanaged(Job) = .empty,
     profiles: std.ArrayListUnmanaged(Profile) = .empty,
     subscriptions: std.ArrayListUnmanaged(Subscription) = .empty,
+    auto_check_subscriptions: bool = false,
     media: std.ArrayListUnmanaged(Media) = .empty,
 
     pub fn allocateId(self: *State) !u64 {
@@ -55,6 +66,7 @@ const Document = struct {
     jobs: []Job = &.{},
     profiles: []Profile = &.{},
     subscriptions: []Subscription = &.{},
+    auto_check_subscriptions: bool = false,
     media: []Media = &.{},
 
     fn validate(self: Document) !void {
@@ -75,6 +87,7 @@ const Document = struct {
             .jobs = .fromOwnedSlice(self.jobs),
             .profiles = .fromOwnedSlice(self.profiles),
             .subscriptions = .fromOwnedSlice(self.subscriptions),
+            .auto_check_subscriptions = self.auto_check_subscriptions,
             .media = .fromOwnedSlice(self.media),
         };
     }
@@ -90,12 +103,16 @@ pub const Store = struct {
             try std.fs.path.join(allocator, &.{ xdg_state_home, "allonsy" })
         else fallback: {
             if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
+            if (builtin.os.tag == .windows) {
+                const local = env.get("LOCALAPPDATA") orelse try std.fs.path.join(allocator, &.{ home, "AppData", "Local" });
+                break :fallback try std.fs.path.join(allocator, &.{ local, "Allonsy" });
+            }
             break :fallback try std.fs.path.join(allocator, &.{ home, ".local", "state", "allonsy" });
         };
         errdefer allocator.free(path);
 
         try std.fs.cwd().makePath(std.fs.path.dirname(path).?);
-        std.posix.mkdir(path, 0o700) catch |err| switch (err) {
+        (if (builtin.os.tag == .windows) std.fs.cwd().makeDir(path) else std.posix.mkdir(path, 0o700)) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
         };
@@ -150,6 +167,7 @@ pub const Store = struct {
             .jobs = state.jobs.items,
             .profiles = state.profiles.items,
             .subscriptions = state.subscriptions.items,
+            .auto_check_subscriptions = state.auto_check_subscriptions,
             .media = state.media.items,
         };
         try document.validate();
@@ -161,6 +179,7 @@ pub const Store = struct {
         try output.flush();
         try output.file_writer.file.sync();
         try output.renameIntoPlace();
+        if (builtin.os.tag == .windows) return;
         switch (std.posix.errno(std.c.fsync(self.directory.fd))) {
             .SUCCESS, .INVAL, .OPNOTSUPP => {},
             .IO => return error.InputOutput,
