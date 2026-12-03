@@ -16,6 +16,7 @@ pub const App = struct {
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
     store: state.Store,
+    live_output: bool = true,
 
     pub fn init(allocator: Allocator, env: *const std.process.EnvMap, home: []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !App {
         return .{
@@ -35,11 +36,12 @@ pub const App = struct {
         return self.runJobs(runner, &.{id});
     }
 
-    fn enqueue(self: App, request: cli.DownloadRequest) !u64 {
+    pub fn enqueue(self: App, request: cli.DownloadRequest) !u64 {
         const guard = try self.store.lock();
         defer guard.close();
         var data = try self.store.load(self.allocator);
-        const options = try self.jobOptions(data, request.profile, request.options);
+        var options = try self.jobOptions(data, request.profile, request.options);
+        if (request.disable_audio_extraction) options.audio_format = null;
         const id = try self.addJob(&data, request.sources, options);
         try self.store.save(data);
         try self.stdout.print("Queued #{d}\n", .{id});
@@ -225,6 +227,7 @@ pub const App = struct {
             .log = log,
             .results_path = results_path,
             .stderr = self.stderr,
+            .live = self.live_output,
         });
     }
 

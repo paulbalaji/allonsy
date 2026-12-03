@@ -1,59 +1,17 @@
 # Allonsy
 
-> Maximum quality through the time vortex.
+Download the best available video and audio and save the original streams as
+MKV. The macOS app and Zig CLI share one queue, library, and set of download
+profiles. Allonsy uses FFmpeg and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
-Allonsy is a command-line video downloader written in Zig, with a persistent
-queue, profiles, subscriptions, and a local library. It uses FFmpeg and
-[`yt-dlp`](https://github.com/yt-dlp/yt-dlp).
+[![Allonsy Downloads view with a queued job, a retryable failure, and completed files](docs/downloads.png)](#quick-start)
 
-Allonsy is not affiliated with or endorsed by YouTube, Google, the BBC,
-Doctor Who, `yt-dlp`, or FFmpeg. The name is a playful use of the ordinary
-French phrase *allons-y* ("let's go"); this project uses no third-party logos,
-artwork, characters, or other brand assets.
+## Quick start
 
-```shell
-allonsy VIDEO_ID
-```
+### Install on macOS
 
-Files are saved to `~/Movies` by default.
-
-## Why this exists
-
-YouTube usually serves its highest-quality video and audio separately. By
-default, Allonsy requests `bestvideo+bestaudio/best` and lets FFmpeg combine the
-original streams without re-encoding them. MKV can hold combinations such as
-VP9 video and Opus audio without forcing a lower-quality codec or a lossy
-conversion.
-
-If a site does not expose separate video-only and audio-only streams, Allonsy
-falls back to that site's best combined stream and still remuxes without
-transcoding. “Best” follows `yt-dlp`'s extractor-specific quality ranking; it is
-not a claim that every source provides a lossless or high-resolution original.
-
-Allonsy also:
-
-- resumes interrupted downloads;
-- refuses to overwrite an existing result;
-- embeds available metadata and chapters;
-- installs a supported JavaScript runtime for current YouTube extraction; and
-- checks that the selected remote formats are downloadable before starting.
-
-## Requirements
-
-- macOS on Apple Silicon or Intel, or a Linux source build
-- [Homebrew](https://brew.sh) for the macOS installer
-- a terminal
-- enough disk space for the original streams (4K files can exceed 1 GB)
-
-For playback, use VLC, IINA, or another player that supports MKV/VP9/Opus.
-
-The installer supplies the remaining dependencies:
-
-- `yt-dlp` and a managed Python 3.13 runtime via `uv`
-- FFmpeg and `ffprobe`
-- Deno, used by `yt-dlp` for YouTube's JavaScript challenges
-
-## Install on another Mac
+On Apple Silicon or Intel, install [Homebrew](https://brew.sh), then run the
+installer from the checkout. Linux users can [build the CLI from source](#build-and-test-from-source).
 
 ```shell
 git clone https://github.com/paulbalaji/allonsy.git
@@ -61,19 +19,68 @@ cd allonsy
 ./install.sh
 ```
 
-The installer verifies the Zig 0.15.2 release archive, builds Allonsy, and
-installs the executable in `~/.local/bin`.
-
-When `~/.local/bin` is not already on `PATH`, the installer adds the required
-export line to `.zprofile` or `.bash_profile` and reports that change.
-
-Open a new terminal after installation and check the executable and its
-dependencies.
+The installer puts the CLI in `~/.local/bin` and installs yt-dlp, FFmpeg,
+and Deno. It adds `~/.local/bin` to your shell profile when needed. Open a new
+terminal, check the dependencies, and replace `VIDEO_ID` with a YouTube ID or
+a quoted URL.
 
 ```shell
-allonsy --version
 allonsy doctor
+allonsy VIDEO_ID
 ```
+
+Files go to `~/Movies` by default. Allonsy resumes partial downloads, skips
+existing results, and embeds available metadata and chapters. Use VLC, IINA,
+or another MKV player to open the files.
+
+### Open the desktop app
+
+Run the installer above for the download tools. Extract Zig 0.15.2 and put
+the directory containing `zig` on `PATH`. Install the Xcode Command Line Tools
+with `xcode-select --install` if needed. [Zig for Apple Silicon](https://ziglang.org/download/0.15.2/zig-aarch64-macos-0.15.2.tar.xz) · [Zig for Intel](https://ziglang.org/download/0.15.2/zig-x86_64-macos-0.15.2.tar.xz)
+
+From the Allonsy checkout on macOS, build and open the app.
+
+```shell
+bash desktop/build.sh
+open zig-out/Allonsy.app
+```
+
+In **Downloads**, paste a URL or video ID. Choose **Inspect formats** to pick a
+specific format, or use the default. Click **Add to queue**, then **Run queue**.
+Open finished files from the queue or find them in **Library**.
+
+## Desktop workflow
+
+![Allonsy Library view with searchable video and audio files and Finder actions](docs/library.png)
+
+The screenshots use sample data. Jobs added from the terminal appear in the
+desktop queue. Use **Profiles** to save a destination, audio format, playlist
+selection, or subtitle preferences. Use **Subscriptions** to check a source on
+demand, or schedule `allonsy subscription run` to check sources automatically.
+
+The desktop app uses AppKit and WebKit for its interface. Its Zig bridge calls
+the same download, workflow, and state modules as the CLI. Both interfaces read
+the same state directory. For a custom `XDG_STATE_HOME`, launch
+`zig-out/Allonsy.app/Contents/MacOS/Allonsy` from the shell where you set it.
+
+## CLI examples
+
+| Task | Command |
+| --- | --- |
+| Download a video | `allonsy VIDEO_ID` |
+| Inspect available formats | `allonsy formats VIDEO_ID` |
+| Download selected playlist entries | `allonsy download --playlist-items 1,3 'PLAYLIST_URL'` |
+| Download a clip | `allonsy download --section 00:20-00:40 VIDEO_ID` |
+| Queue a job for later | `allonsy queue add VIDEO_ID` |
+| Run queued jobs | `allonsy queue run` |
+| Find a downloaded file | `allonsy library list 'SEARCH TERM'` |
+| See commands and download options | `allonsy --help` |
+
+The default format selector is `bestvideo+bestaudio/best`. FFmpeg combines the
+original streams into MKV and remuxes combined streams when needed. Allonsy
+checks the selected formats before downloading. The quality ranking comes
+from the site's yt-dlp extractor.
 
 ## Install with an LLM
 
@@ -88,6 +95,9 @@ preserving local changes; run the installer; then verify Allonsy, yt-dlp,
 yt-dlp-ejs, FFmpeg, Deno, and a fresh login shell. Do not download a test video
 unless I provide a URL. Report installed paths, versions, checks performed, and
 any remaining manual steps.
+
+If I ask for the desktop app, follow the desktop build steps in the README and
+verify that Allonsy.app opens.
 ```
 
 [`SETUP_WITH_CODEX.md`](SETUP_WITH_CODEX.md) contains the complete checklist the
@@ -175,8 +185,9 @@ git pull --ff-only
 ./install.sh
 ```
 
-The installer replaces the v1 Python command with the v2 Zig binary at the
-same path and upgrades `yt-dlp`. Your existing media files stay in place.
+The installer replaces the CLI at the same path and upgrades yt-dlp. The app
+and CLI keep using your existing queue and media files. Run `bash desktop/build.sh`
+again to update the desktop build.
 
 ## Dependency and supply-chain model
 
@@ -214,10 +225,25 @@ zig test -target native-macos.11.0 -lc src/main.zig
 bash tests/cli.sh "$PWD/zig-out/bin/allonsy"
 ```
 
-## TODO for v3
+For the desktop integration check on macOS, build the app and run the offline
+state-sharing test against the CLI and app engine.
 
-- Build a desktop GUI for downloads, the queue, the library, profiles, and
-  subscriptions.
+```shell
+bash desktop/build.sh
+python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy.app/Contents/MacOS/allonsy-engine
+```
+
+The headless WebKit suite exercises the desktop UI with a simulated native
+bridge. Run it on macOS or supported Linux distributions with Node.js 24.
+
+```shell
+npm ci --prefix tests/ui
+npm exec --prefix tests/ui -- playwright install webkit
+npm test --prefix tests/ui
+```
+
+On Linux, add `--with-deps` to the Playwright install command if you need the
+WebKit system libraries.
 
 ## Playback
 
@@ -258,6 +284,9 @@ cookie, hook, and post-processing behavior cannot be changed implicitly.
 
 ## Legal note
 
+Allonsy is an independent project. Its name comes from the French phrase
+*allons-y* ("let's go"). The Allonsy artwork is original.
+
 Allonsy is a general-purpose interoperability tool. Only download media when
 the service permits it, you have permission from the relevant rights holders,
 or applicable law otherwise allows it. You are responsible for complying with
@@ -267,7 +296,9 @@ use. Allonsy does not bypass DRM and does not grant rights to downloaded media.
 ## License
 
 Allonsy is available under the [MIT License](LICENSE). Its separately installed
-dependencies have their own licenses and terms.
+dependencies have their own licenses and terms. The desktop app bundles
+[Doto](desktop/assets/doto-OFL.txt) and [Space Mono](desktop/assets/space-mono-OFL.txt)
+under the SIL Open Font License.
 
 ## Contributing and support
 

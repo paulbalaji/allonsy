@@ -27,7 +27,16 @@ const download_options_help =
     \\
 ;
 
-pub const help = usage ++
+const wordmark =
+    \\ > >      ###  #     #      ###  #   #  #### #   #
+    \\  > >    #   # #     #     #   # ##  # #      # #
+    \\   > >   ##### #     #     #   # # # #  ###    #
+    \\  > >    #   # #     #     #   # #  ##     #   #
+    \\ > >     #   # ##### #####  ###  #   # ####    #
+    \\
+;
+
+pub const help = wordmark ++ "\n" ++ usage ++
     \\
     \\Download the best available video and audio streams and losslessly mux them into MKV by default.
     \\SOURCE is a video URL or YouTube video ID. Pass -- before a source beginning with a dash.
@@ -48,12 +57,13 @@ pub const help = usage ++
     \\
 ++ download_options_help;
 
-pub const version = "Allonsy 2.0.0\n";
+pub const version = "Allonsy 3.0.0\n";
 
 pub const DownloadRequest = struct {
     sources: []const []const u8,
     options: download.Options,
     profile: ?[]const u8,
+    disable_audio_extraction: bool = false,
 };
 
 pub const QueueAction = union(enum) {

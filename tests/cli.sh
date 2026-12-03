@@ -19,8 +19,9 @@ expect_status() {
 }
 
 bash -n install.sh
-[[ $("$allonsy" --version) == 'Allonsy 2.0.0' ]]
+[[ $("$allonsy" --version) == 'Allonsy 3.0.0' ]]
 "$allonsy" --help >"$fixture/help"
+grep -Fq ' > >      ###' "$fixture/help"
 grep -Fq 'subscription' "$fixture/help"
 [[ ! -e "$XDG_STATE_HOME" ]]
 expect_status 2 "$allonsy" --unrecognized-option

@@ -33,6 +33,32 @@ jobs:
           ./zig-out/bin/allonsy --help >/dev/null
       - name: Run tests
         run: zig build test --summary all
+      - name: Build and test macOS desktop app
+        if: runner.os == 'macOS'
+        run: |
+          bash desktop/build.sh
+          zig test -target native-macos.11.0 -lc src/desktop.zig
+          python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy.app/Contents/MacOS/allonsy-engine
+
+  desktop-ui:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: tests/ui
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install test dependencies
+        run: npm ci
+      - name: Install headless WebKit
+        run: npm exec -- playwright install --with-deps webkit
+      - name: Test desktop UI
+        run: npm test
 
   shellcheck:
     runs-on: ubuntu-24.04

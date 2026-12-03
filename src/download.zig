@@ -23,7 +23,7 @@ pub const Options = struct {
     section: ?[]const u8 = null,
     rate_limit: ?[]const u8 = null,
     archive: ?[]const u8 = null,
-    inspection: enum { none, formats, playlist } = .none,
+    inspection: enum { none, formats, playlist, details } = .none,
 };
 
 pub const Capture = struct {
@@ -141,7 +141,7 @@ fn commandArgs(
     });
     // --no-playlist only disambiguates links to a video within a playlist.
     // A playlist-only link also needs a limit unless the user opted in.
-    const default_items: ?[]const u8 = if (!playlist and options.inspection == .none) "1" else null;
+    const default_items: ?[]const u8 = if (!playlist and (options.inspection == .none or options.inspection == .details)) "1" else null;
     if (options.playlist_items orelse default_items) |items| {
         try argv.appendSlice(allocator, &.{ "--playlist-items", items });
     }
@@ -150,6 +150,7 @@ fn commandArgs(
         .none => try appendDownloadArgs(allocator, &argv, output_dir, options, results_path, child_env),
         .formats => try argv.appendSlice(allocator, &.{ "--simulate", "--list-formats" }),
         .playlist => try argv.appendSlice(allocator, &.{ "--simulate", "--flat-playlist", "--dump-json" }),
+        .details => try argv.appendSlice(allocator, &.{ "--simulate", "--dump-single-json" }),
     }
 
     // Keep every source positional, even when it starts with a dash.
@@ -243,6 +244,13 @@ fn childEnvironment(allocator: Allocator, env: *const std.process.EnvMap) !std.p
         if (env.get(key)) |value| try filtered.put(key, value);
     }
     return filtered;
+}
+
+pub fn inspectFormats(allocator: Allocator, env: *const std.process.EnvMap, programs: Programs, source: []const u8) !std.process.Child.RunResult {
+    var child_env = try childEnvironment(allocator, env);
+    defer child_env.deinit();
+    const argv = try commandArgs(allocator, programs, "", &.{source}, .{ .inspection = .details }, null, &child_env);
+    return std.process.Child.run(.{ .allocator = allocator, .argv = argv, .env_map = &child_env, .max_output_bytes = 16 * 1024 * 1024 });
 }
 
 pub fn run(
