@@ -67,7 +67,7 @@ pub const help = wordmark ++ "\n" ++ usage ++
     \\
 ++ download_options_help;
 
-pub const version = "Allonsy 3.1.0\n";
+pub const version = "Allonsy 3.2.0\n";
 
 pub const DownloadRequest = struct {
     sources: []const []const u8,
@@ -92,6 +92,9 @@ pub const QueueAction = union(enum) {
 pub const LibraryAction = union(enum) {
     list: ?[]const u8,
     export_json,
+    metrics,
+    metadata: u64,
+    search_subtitles: []const u8,
     import_file: []const u8,
     favorite: struct { id: u64, enabled: bool },
     details: struct { id: u64, tags: ?[]const u8 = null, notes: ?[]const u8 = null },
@@ -112,6 +115,7 @@ pub const SubscriptionAction = union(enum) {
     list,
     add: struct { name: []const u8, url: []const u8, every_hours: u32, profile: ?[]const u8 },
     run: ?[]const u8,
+    reconcile: []const u8,
     remove: []const u8,
     active: struct { name: []const u8, enabled: bool },
 };
@@ -150,6 +154,9 @@ const Operation = enum {
     queue_log,
     library_list,
     library_export,
+    library_metrics,
+    library_metadata,
+    library_search_subtitles,
     library_import,
     library_favorite,
     library_tags,
@@ -165,6 +172,7 @@ const Operation = enum {
     subscription_list,
     subscription_add,
     subscription_run,
+    subscription_reconcile,
     subscription_remove,
     subscription_active,
     backup_save,
@@ -240,6 +248,9 @@ const queue_commands = [_]Command{
 const library_commands = [_]Command{
     .{ .usage = "list [QUERY]", .operation = .library_list, .arity = .optional },
     .{ .usage = "export", .operation = .library_export, .arity = .none },
+    .{ .usage = "metrics", .operation = .library_metrics, .arity = .none },
+    .{ .usage = "metadata ID", .operation = .library_metadata, .arity = .one },
+    .{ .usage = "search-subtitles QUERY", .operation = .library_search_subtitles, .arity = .one },
     .{ .usage = "import FILE", .operation = .library_import, .arity = .one },
     .{ .usage = "favorite ID on|off", .operation = .library_favorite, .arity = .two },
     .{ .usage = "tags ID TAGS", .operation = .library_tags, .arity = .two },
@@ -259,6 +270,7 @@ const subscription_commands = [_]Command{
     .{ .usage = "list", .operation = .subscription_list, .arity = .none },
     .{ .usage = "add NAME URL [--every HOURS] [--profile NAME]", .operation = .subscription_add, .arity = .two, .flags = .subscription },
     .{ .usage = "run [NAME]", .operation = .subscription_run, .arity = .optional },
+    .{ .usage = "reconcile NAME", .operation = .subscription_reconcile, .arity = .one },
     .{ .usage = "remove NAME", .operation = .subscription_remove, .arity = .one },
     .{ .usage = "active NAME on|off", .operation = .subscription_active, .arity = .two },
 };
@@ -527,6 +539,9 @@ fn makeAction(
         .queue_log => .{ .queue = .{ .log = try parsePositiveInt(args[0]) } },
         .library_list => .{ .library = .{ .list = if (args.len == 0) null else args[0] } },
         .library_export => .{ .library = .export_json },
+        .library_metrics => .{ .library = .metrics },
+        .library_metadata => .{ .library = .{ .metadata = try parsePositiveInt(args[0]) } },
+        .library_search_subtitles => .{ .library = .{ .search_subtitles = args[0] } },
         .library_import => .{ .library = .{ .import_file = args[0] } },
         .library_favorite => .{ .library = .{ .favorite = .{
             .id = try parsePositiveInt(args[0]),
@@ -550,6 +565,7 @@ fn makeAction(
             .profile = profile,
         } } },
         .subscription_run => .{ .subscription = .{ .run = if (args.len == 0) null else args[0] } },
+        .subscription_reconcile => .{ .subscription = .{ .reconcile = args[0] } },
         .subscription_remove => .{ .subscription = .{ .remove = args[0] } },
         .subscription_active => .{ .subscription = .{ .active = .{
             .name = args[0],

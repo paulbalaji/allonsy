@@ -46,7 +46,22 @@ Install yt-dlp, FFmpeg, ffprobe, and Deno first. Run `./allonsy doctor` or
 | Linux x86-64 | `Allonsy/Allonsy` | WebKitGTK 4.1 (2.40 or later) and download tools on `PATH` |
 | Windows x64 | `Allonsy/Allonsy.exe` | Microsoft Edge WebView2 Runtime and download tools on `PATH` |
 
-Use the CLI and desktop app from the same release. Existing 3.0 state opens directly in 3.1.
+Use the CLI and desktop app from the same release. The app opens existing
+Allonsy 3.x state directly.
+
+From a Windows archive, run `.\setup-windows.ps1` in PowerShell to install
+download tools through WinGet. If your PowerShell policy blocks the script,
+run the WinGet commands directly.
+
+```powershell
+winget install --exact --source winget --id Microsoft.EdgeWebView2Runtime
+winget install --exact --source winget --id yt-dlp.yt-dlp
+winget install --exact --source winget --id Gyan.FFmpeg
+winget install --exact --source winget --id DenoLand.Deno
+```
+
+Open a new terminal and run `.\cli\allonsy.exe doctor` to check the download
+tools. Run `ffprobe -version` to confirm the library metadata reader is available.
 
 ### Build the macOS desktop app
 
@@ -63,7 +78,7 @@ open zig-out/Allonsy.app
 
 ## Desktop workflow
 
-![Allonsy Library view with searchable video and audio files and Finder actions](docs/library.png)
+![Allonsy Library showing playback controls, subtitle search, and disk usage](docs/library.png)
 
 The screenshots use sample data.
 
@@ -73,12 +88,22 @@ The screenshots use sample data.
    playlist items** to select individual entries.
 3. Add jobs and select **Run queue**. Pause, resume, or cancel a running job.
    Requeue failed jobs together and open individual logs.
-4. In **Library**, open, import, or convert a file. Group by folder, add
-   notes and tags, and use favorites to find files later.
+4. In **Library**, select **Play** to preview a video or audio file in the app.
+   Use **Open file** for your system player. Group by folder, first tag, or
+   download source. Open **Details** to read available metadata, or **Scan
+   usage** to find missing files and byte-for-byte duplicates.
+   **Search subtitles** finds phrases in matching VTT or SRT files and opens
+   the first matching cue in the player.
 
 **Profiles** save format, destination, and sign-in settings. Use a hostname or
 an HTTP(S) URL with `*` in its path to apply settings automatically. **Subscriptions**
 checks saved sources on demand or periodically while the app is open.
+
+Enable **Keep running in tray** to hide the window when you close it and
+keep automatic checks enabled while Allonsy is running. Your desktop can
+throttle background checks. The tray menu shows queue status and offers basic
+queue controls. On Linux, the option appears once a compatible tray is
+available. Quit from the tray to exit the app.
 
 The macOS, GTK, and Windows hosts use the same HTML interface and Zig
 engine. Jobs added from the terminal appear in the desktop queue. Set
@@ -184,6 +209,12 @@ an existing file, `library tags ID 'tag one,tag two'` to replace its tags, and
 `library favorite ID on` to mark it as a favorite. `library export` writes the
 file index and its tags and favorites as JSON.
 
+`library metadata ID` reads codecs, duration, and embedded tags with ffprobe.
+`library metrics` scans the indexed paths for current sizes, missing files, and
+byte-for-byte duplicate groups. `library search-subtitles 'PHRASE'` finds the
+first matching cue per indexed file in nearby VTT or SRT tracks. These commands
+return JSON.
+
 ### Profiles and subscriptions
 
 ```shell
@@ -198,6 +229,9 @@ allonsy subscription run
 `subscription run` checks due sources and uses a per-subscription archive to
 skip media already downloaded. Pass a subscription name to check it immediately.
 Failed jobs are retried at the next scheduled check for that subscription.
+`subscription reconcile NAME` checks the source again outside its archive to
+recover missing files. Existing outputs are kept. The desktop offers the same
+action through **Reconcile** on enabled subscriptions.
 To check periodically, call the command from your system scheduler. For example,
 add this line with `crontab -e`.
 
@@ -287,6 +321,31 @@ python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy.app/Contents/MacOS/
 On Ubuntu, install `libwebkit2gtk-4.1-dev` and run `bash desktop/build.sh`.
 On Windows x64, install the .NET 10 SDK and Zig, then run
 `pwsh -File desktop/build.ps1`. Both builds write a desktop bundle in `zig-out/Allonsy`.
+
+### Windows release signing
+
+The Windows signing job uses Microsoft Artifact Signing with an identity-validated
+Public Trust certificate profile. Assign the federated Azure principal the
+Certificate Profile Signer role for that profile. In the GitHub
+`windows-signing` environment, restrict deployments to the default branch
+before granting the Azure role. Use the OIDC subject
+`repo:paulbalaji/allonsy:environment:windows-signing`. [Microsoft setup guide](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)
+
+Set these GitHub environment variables.
+
+| Variable | Value |
+| --- | --- |
+| `AZURE_CLIENT_ID` | Federated principal’s application ID |
+| `AZURE_TENANT_ID` | Azure tenant ID |
+| `AZURE_SUBSCRIPTION_ID` | Azure subscription ID |
+| `ARTIFACT_SIGNING_ENDPOINT` | Artifact Signing endpoint for the account’s region |
+| `ARTIFACT_SIGNING_ACCOUNT` | Signing account name |
+| `ARTIFACT_SIGNING_PROFILE` | Public Trust certificate profile name |
+
+Run the CI workflow on the default branch with `sign_windows` enabled. The
+signing job takes the tested Windows package from that run, signs and verifies
+the desktop launcher and assembly, engine, CLI, and setup script, then uploads
+`allonsy-windows-x86_64-signed.zip`.
 
 The headless WebKit suite exercises the desktop UI with a simulated native
 bridge and checks the packaged landing page. Run it on macOS or supported Linux

@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; media-src http://127.0.0.1:*; connect-src http://127.0.0.1:*; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
   <title>Allonsy</title>
   <link rel="stylesheet" href="app.css">
   <script src="app.js" defer></script>
@@ -17,6 +18,7 @@
       <button class="nav" data-page="profiles"><span class="nav-icon" aria-hidden="true"><img src="navigation-icons.png" alt=""></span>Profiles</button>
       <button class="nav" data-page="subscriptions"><span class="nav-icon" aria-hidden="true"><img src="navigation-icons.png" alt=""></span>Subscriptions</button>
     </nav>
+    <label id="tray-option" class="tray-option" hidden><input id="tray-enabled" type="checkbox">Keep running in tray</label>
     <div class="destination"><span>Default destination</span><strong id="default-destination">~/Movies</strong></div>
   </aside>
 
@@ -90,7 +92,10 @@
         <div class="section-heading">
           <div><h2 id="queue-heading">Queue</h2><p id="queue-count">No downloads yet</p></div>
           <div class="actions">
-            <select id="queue-order" aria-label="Queue display order"><option value="newest">Newest</option><option value="oldest">Oldest</option><option value="status">Status</option></select>
+            <select id="queue-order" aria-label="Queue display order">
+              <option value="newest">Newest</option><option value="oldest">Oldest</option><option value="status">Status</option>
+              <option value="title">Title A–Z</option><option value="progress">Progress</option>
+            </select>
             <button id="retry-failed" type="button" disabled>Requeue failed</button>
             <button class="primary" id="run-queue" type="button" aria-keyshortcuts="Meta+Enter Control+Enter" disabled>Run queue</button>
           </div>
@@ -114,13 +119,51 @@
         <button id="library-export" type="button">Export list</button>
       </div>
       <div class="library-toolbar">
-        <label>Group by <select id="library-group"><option value="none">None</option><option value="folder">Folder</option></select></label>
+        <label>Group by <select id="library-group"><option value="none">None</option><option value="folder">Folder</option><option value="tag">First tag</option><option value="source">Download source</option><option value="date">File date</option></select></label>
         <span id="library-summary"></span>
+        <button id="library-scan" type="button">Scan usage</button>
       </div>
+      <section class="panel auxiliary" id="library-metrics" aria-labelledby="library-metrics-title" hidden>
+        <div class="section-heading"><h2 id="library-metrics-title">Library usage</h2><button id="close-library-metrics" type="button">Close</button></div>
+        <p id="library-metrics-status" role="status"></p>
+        <ul id="library-duplicates"></ul>
+      </section>
+      <details class="panel auxiliary subtitle-search">
+        <summary>Search subtitles</summary>
+        <form id="library-subtitle-search">
+          <label>Caption phrase<input name="query" type="search" maxlength="512" required></label>
+          <button type="submit">Find captions</button>
+          <p id="library-subtitle-status" role="status"></p>
+          <ul id="library-subtitle-results"></ul>
+        </form>
+      </details>
+      <section id="library-player" class="panel auxiliary" aria-labelledby="library-player-title" hidden>
+        <div class="section-heading">
+          <h2 id="library-player-title" tabindex="-1"></h2>
+          <button id="close-library-player" type="button" aria-label="Close player">Close</button>
+        </div>
+        <p id="library-player-status" role="status"></p>
+        <video id="library-player-media" controls playsinline preload="metadata" crossorigin="anonymous" hidden></video>
+        <div id="library-player-navigation" class="actions" hidden>
+          <button id="previous-library-file" type="button">Previous</button>
+          <button id="next-library-file" type="button">Next</button>
+          <label><input type="checkbox" id="autoplay-library-files"> Play next automatically</label>
+        </div>
+        <details id="library-player-chapters" class="player-index" hidden>
+          <summary>Chapters</summary>
+          <div id="library-player-chapter-list"></div>
+        </details>
+        <details id="library-player-transcript" class="player-index" hidden>
+          <summary>Transcript</summary>
+          <div id="library-player-transcript-list"></div>
+        </details>
+      </section>
       <form id="library-details-editor" class="panel auxiliary" hidden>
         <h2 id="library-details-title">Edit file details</h2>
         <label>Tags<input name="tags" placeholder="Field recordings, Coast"></label>
         <label>Notes<textarea name="notes" rows="3"></textarea></label>
+        <button id="probe-library-file" type="button">Read media metadata</button>
+        <div id="library-metadata" aria-live="polite"></div>
         <div class="actions"><button type="button" id="cancel-library-details">Cancel</button><button class="primary" type="submit">Save details</button></div>
       </form>
       <div id="media" class="panel rows"></div>
@@ -165,7 +208,16 @@
         </div>
       </form>
       <section class="section">
-        <div class="section-heading"><h2>Sources</h2><button id="run-due" disabled>Check due sources</button></div>
+        <div class="section-heading">
+          <h2>Sources</h2>
+          <div class="actions">
+            <select id="subscription-order" aria-label="Subscription display order">
+              <option value="added">Added order</option><option value="name">Name A–Z</option><option value="source">Source A–Z</option>
+              <option value="interval">Check interval</option><option value="next">Next check</option>
+            </select>
+            <button id="run-due" disabled>Check due sources</button>
+          </div>
+        </div>
         <label class="automatic-checks"><input id="automatic-checks" type="checkbox">Check automatically while Allonsy is open</label>
         <div id="subscription-list" class="panel rows"></div>
       </section>

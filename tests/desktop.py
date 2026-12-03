@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import wave
 
 
 def main():
@@ -101,6 +102,8 @@ def main():
         assert run_cli("profile", "list").splitlines() == ["Music"]
 
         run_cli("subscription", "add", " Feed ", "https://example.com/feed")
+        assert request("subscription_active", name=" Feed ", enabled=False)["ok"]
+        assert "Enable checks for subscription ' Feed ' first" in request("subscription_reconcile", name=" Feed ")["message"]
         assert request("subscription_remove", name=" Feed ")["ok"]
         assert [sub["name"] for sub in request("snapshot")["data"]["subscriptions"]] == ["Videos"]
         assert request("subscription_auto_check", enabled=True)["ok"]
@@ -120,6 +123,28 @@ def main():
         assert files[0]["path"] in run_cli("library", "list", "field notes")
         run_cli("library", "note", str(files[0]["id"]), "Recorded at high tide.")
         assert files[0]["path"] in run_cli("library", "list", "high tide")
+        caption = path.with_suffix(".en-US.vtt")
+        caption.write_text(
+            "WEBVTT\n\nNOTE hidden words\n\n00:00:02.500 --> 00:00:04.000\nA coastal survey\n",
+            encoding="utf-8",
+        )
+        matches = request("library_search_subtitles", source="COASTAL SURVEY")["data"]
+        assert matches == json.loads(run_cli("library", "search-subtitles", "coastal survey"))
+        assert matches == [{"id": files[0]["id"], "track": caption.name, "seconds": 2.5}]
+        assert request("library_search_subtitles", source="hidden words")["data"] == []
+        copy = Path(directory) / "Copy.mp4"
+        copy.write_bytes(b"fixture")
+        run_cli("library", "import", str(copy))
+        metrics = request("library_metrics")["data"]
+        assert metrics == json.loads(run_cli("library", "metrics"))
+        assert metrics["available"] == 2 and metrics["bytes"] == 14
+        assert len(metrics["duplicates"]) == 1
+        assert metrics["duplicates"][0]["ids"][0] == files[0]["id"]
+        modified_at = 1_753_188_000
+        os.utime(path, (modified_at, modified_at))
+        copy.unlink()
+        assert request("library_dates")["data"] == [{"id": files[0]["id"], "modified_at": modified_at}]
+        run_cli("library", "forget", str(metrics["duplicates"][0]["ids"][1]))
         exported = Path(directory) / "library.json"
         assert request("library_export", output=str(exported))["ok"]
         assert json.loads(exported.read_text(encoding="utf-8")) == json.loads(run_cli("library", "export"))
@@ -148,12 +173,26 @@ def main():
         assert request("backup_restore", source=str(backup))["ok"]
         run_cli("subscription", "run")
         assert not request("subscription_run", name="Videos")["ok"]
+        assert not request("subscription_reconcile", name="Videos")["ok"]
         safe = request("snapshot")["data"]
         assert safe["jobs"] == [] and safe["auto_check_subscriptions"] is True
         assert safe["profiles"][0]["options"]["before_download"]
         assert request("subscription_active", name="Videos", enabled=True)["ok"]
         assert request("snapshot")["data"]["subscriptions"][0]["enabled"] is True
         env["XDG_STATE_HOME"] = original
+        if os.environ.get("ALLONSY_TEST_FFPROBE") == "1":
+            tone = Path(directory) / "Metadata fixture.wav"
+            with wave.open(str(tone), "wb") as output:
+                output.setparams((1, 2, 8000, 8000, "NONE", "not compressed"))
+                output.writeframes(bytes(16000))
+            run_cli("library", "import", str(tone))
+            media_id = request("snapshot")["data"]["media"][-1]["id"]
+            metadata = request("library_metadata", id=media_id)["data"]
+            assert metadata == json.loads(run_cli("library", "metadata", str(media_id)))
+            assert metadata["format"]["format_name"] == "wav"
+            assert metadata["streams"][0]["codec_name"] == "pcm_s16le"
+            assert metadata["streams"][0]["channels"] == 1
+            print("FFprobe metadata is available through both the CLI and desktop engine")
         print("Desktop engine and CLI share queue, profiles, subscriptions, and library")
 
 

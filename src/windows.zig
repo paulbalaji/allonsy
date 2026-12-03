@@ -6,6 +6,18 @@ const api = @cImport({
     @cInclude("shellapi.h");
 });
 
+pub fn isolateStandardPipes() !void {
+    for ([_]win.DWORD{ win.STD_INPUT_HANDLE, win.STD_OUTPUT_HANDLE, win.STD_ERROR_HANDLE }) |stream| {
+        const handle = win.GetStdHandle(stream) catch |err| switch (err) {
+            error.NoStandardHandleAttached => continue,
+            else => return err,
+        };
+        if (api.GetFileType(handle) == api.FILE_TYPE_PIPE) {
+            try win.SetHandleInformation(handle, win.HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
+
 pub const ProcessJob = struct {
     handle: win.HANDLE,
 
