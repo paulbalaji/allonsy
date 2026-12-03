@@ -34,14 +34,15 @@
         <div class="settings-row">
           <label>Profile<select name="profile" data-profiles><option value="">Default</option></select></label>
           <button data-choose-directory type="button">Choose destination</button>
-          <span class="path" data-destination>Default destination</span>
+          <button data-reset-directory type="button" hidden>Reset destination</button>
+          <span class="path" data-destination aria-live="polite">Profile or default destination</span>
           <span id="selected-format" class="selected-format" hidden></span>
         </div>
         <div data-options></div>
       </form>
 
       <section id="inspection" class="panel auxiliary" aria-label="Available formats" hidden>
-        <div class="section-heading"><div><h2 id="inspection-title">Available formats</h2><p id="inspection-source"></p></div><button id="close-inspection" type="button">Close</button></div>
+        <div class="section-heading"><div><h2 id="inspection-title" tabindex="-1">Available formats</h2><p id="inspection-source"></p></div><button id="close-inspection" type="button">Close</button></div>
         <div id="format-list" class="format-list"></div>
       </section>
 
@@ -51,7 +52,7 @@
       </section>
 
       <section id="log" class="panel auxiliary" aria-labelledby="log-title" hidden>
-        <div class="section-heading"><h2 id="log-title">Download log</h2><div class="actions"><button id="refresh-log">Refresh log</button><button id="close-log">Close</button></div></div>
+        <div class="section-heading"><h2 id="log-title" tabindex="-1">Download log</h2><div class="actions"><button id="refresh-log">Refresh log</button><button id="close-log">Close</button></div></div>
         <pre id="log-lines" tabindex="0"></pre>
       </section>
     </section>
@@ -70,7 +71,12 @@
       </section>
       <form id="profile-editor" class="panel auxiliary" hidden>
         <div class="section-heading"><h2 id="profile-editor-title">New profile</h2><button id="cancel-profile" type="button">Cancel</button></div>
-        <div class="settings-row"><label>Profile name<input name="name" required autocomplete="off"></label><button data-choose-directory type="button">Choose destination</button><span class="path" data-destination>Default destination</span></div>
+        <div class="settings-row">
+          <label>Profile name<input name="name" required autocomplete="off"></label>
+          <button data-choose-directory type="button">Choose destination</button>
+          <button data-reset-directory type="button" hidden>Reset destination</button>
+          <span class="path" data-destination aria-live="polite">Default destination</span>
+        </div>
         <div data-options></div>
         <button class="primary" type="submit">Save profile</button>
       </form>

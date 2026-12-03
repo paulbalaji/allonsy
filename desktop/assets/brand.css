@@ -1,0 +1,31 @@
+@font-face {
+  font-family: Doto;
+  src: url("doto-allonsy.woff2") format("woff2");
+  font-weight: 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Space Mono";
+  src: url("space-mono-regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+
+:root {
+  --bg: #101516;
+  --sidebar: #13191a;
+  --panel: #192122;
+  --input: #111819;
+  --line: #354345;
+  --line-strong: #657772;
+  --text: #f1f4eb;
+  --muted: #aab8b2;
+  --mint: #a9f5d2;
+  --accent-hover: #cdfbe4;
+  --ink: #10231a;
+  --warning: #f2ca8d;
+  --danger: #ffb0a5;
+  --display: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --mono: "Space Mono", ui-monospace, monospace;
+}

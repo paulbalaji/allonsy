@@ -6,6 +6,7 @@ test("queues inspected video with an audio profile, recovers failure, and finds 
   const recording = { id: 5, job_id: 12, path: "/fixture/Movies/Field Recording.mp4" };
   const downloadError = "A job failed. Open its log for details.";
   const logLine = "ERROR: Fixture download failed";
+  let logText = logLine;
   let failDownload;
   const activeDownload = new Promise(resolve => { failDownload = resolve; });
 
@@ -32,7 +33,7 @@ test("queues inspected video with an audio profile, recovers failure, and finds 
     state.worker_active = false;
     throw new Error(downloadError);
   });
-  handlers.set("log", () => logLine);
+  handlers.set("log", () => logText);
   handlers.set("retry", () => {
     state.jobs[0].job.status = "complete";
     state.media.push(recording);
@@ -45,19 +46,28 @@ test("queues inspected video with an audio profile, recovers failure, and finds 
   await expect(button("Run queue")).toBeDisabled();
   await page.getByLabel("Source", { exact: true }).fill(source);
   await page.getByRole("combobox", { name: "Profile", exact: true }).selectOption("Listening");
-  await button("Inspect formats").click();
+  const inspect = button("Inspect formats");
+  await inspect.press("Enter");
   const formats = page.getByRole("region", { name: "Available formats" });
-  await expect(formats.getByRole("heading", { name: "Field Recording" })).toBeVisible();
+  const formatTitle = formats.getByRole("heading", { name: "Field Recording" });
+  await expect(formatTitle).toBeFocused();
+  await formats.getByRole("button", { name: "Close", exact: true }).press("Enter");
+  await expect(formats).toBeHidden();
+  await expect(inspect).toBeFocused();
+  await inspect.press("Enter");
+  await expect(formatTitle).toBeFocused();
   await expect(formats.getByText("1920x1080 · mp4 · Format 137")).toBeVisible();
   await expect(formats.getByText("2 formats", { exact: true })).toBeVisible();
-  await button("Use 137").click();
+  await button("Use 137").press("Enter");
   await expect(formats).toBeHidden();
+  await expect(inspect).toBeFocused();
   await expect(page.getByText("Selected format 137")).toBeVisible();
   await button("Add to queue").click();
   await expect(queue.getByText(source, { exact: true })).toBeVisible();
   await expect(queue.getByText("Queued", { exact: true })).toBeVisible();
   await expect(page.getByLabel("Source", { exact: true })).toHaveValue("");
   expect(calls).toEqual([
+    { op: "inspect", source },
     { op: "inspect", source },
     {
       op: "enqueue", source, profile: "Listening", disable_audio_extraction: true,
@@ -75,16 +85,24 @@ test("queues inspected video with an audio profile, recovers failure, and finds 
   }
   await expect(page.getByRole("status")).toHaveText(downloadError);
   await expect(queue.getByText("Failed", { exact: true })).toBeVisible();
-  await button("View log").click();
+  const viewLog = button("View log");
+  await viewLog.press("Enter");
   const log = page.getByRole("region", { name: "Job 12 log" });
+  await expect(log.getByRole("heading", { name: "Job 12 log" })).toBeFocused();
   await expect(log.getByText(logLine, { exact: true })).toBeVisible();
-  await log.getByRole("button", { name: "Close", exact: true }).click();
+  logText = `${logLine}\nFixture log refreshed.`;
+  const refreshLog = log.getByRole("button", { name: "Refresh log", exact: true });
+  await refreshLog.press("Enter");
+  await expect(log.getByText(/Fixture log refreshed\./)).toBeVisible();
+  await expect(refreshLog).toBeFocused();
+  await log.getByRole("button", { name: "Close", exact: true }).press("Enter");
   await expect(log).toBeHidden();
+  await expect(viewLog).toBeFocused();
 
   await button("Retry").click();
   await expect(queue.getByText("Complete", { exact: true })).toBeVisible();
   await expect(queue.getByText("Field Recording.mp4", { exact: true })).toBeVisible();
-  expect(calls.slice(-3)).toEqual([{ op: "run" }, { op: "log", id: 12 }, { op: "retry", id: 12 }]);
+  expect(calls.slice(-4)).toEqual([{ op: "run" }, { op: "log", id: 12 }, { op: "log", id: 12 }, { op: "retry", id: 12 }]);
 
   await button("Library").click();
   await expect(button("Library")).toHaveAttribute("aria-current", "page");
@@ -126,6 +144,32 @@ test("polls for queue and worker updates from outside the desktop app", async ({
   expect(calls).toEqual([]);
 });
 
+test("opening a job's files clears an earlier library search", async ({ page, desktop }) => {
+  const { state, calls } = desktop;
+  const entry = jobView(12, "https://media.example.test/playlist");
+  entry.job.status = "complete";
+  state.jobs.push(entry);
+  state.media.push(
+    { id: 1, job_id: 12, path: "/fixture/Movies/Track One.mp4" },
+    { id: 2, job_id: 12, path: "/fixture/Movies/Track Two.mp4" },
+  );
+
+  const button = name => page.getByRole("button", { name, exact: true });
+  await button("Library").click();
+  await expect(page.getByText("Track One.mp4", { exact: true })).toBeVisible();
+  const search = page.getByRole("searchbox", { name: "Search library" });
+  await search.fill("nothing matches");
+  await expect(page.getByText("No files match this search.")).toBeVisible();
+
+  await button("Downloads").click();
+  await button("View files").press("Enter");
+  await expect(search).toHaveValue("");
+  await expect(page.getByText("Track One.mp4", { exact: true })).toBeVisible();
+  await expect(page.getByText("Track Two.mp4", { exact: true })).toBeVisible();
+  await expect(search).toBeFocused();
+  expect(calls).toEqual([]);
+});
+
 test("creates, edits, and applies a reusable download profile", async ({ page, desktop }) => {
   const { state, handlers, calls } = desktop;
   const destination = "/fixture/Clips";
@@ -139,6 +183,10 @@ test("creates, edits, and applies a reusable download profile", async ({ page, d
 
   const button = name => page.getByRole("button", { name, exact: true });
   await button("Profiles").click();
+  await button("New profile").press("Enter");
+  await expect(page.getByLabel("Profile name")).toBeFocused();
+  await button("Cancel").press("Enter");
+  await expect(button("New profile")).toBeFocused();
   await button("New profile").click();
   await page.getByLabel("Profile name").fill("Clips");
   await button("Choose destination").click();
@@ -149,7 +197,12 @@ test("creates, edits, and applies a reusable download profile", async ({ page, d
   await clipRange.fill("00:15-01:05");
   await button("Save profile").click();
   await expect(page.getByRole("status")).toHaveText("Profile saved.");
+  await expect(button("New profile")).toBeFocused();
 
+  await button("Edit profile").press("Enter");
+  await expect(page.getByLabel("Profile name")).toBeFocused();
+  await button("Cancel").press("Enter");
+  await expect(button("Edit profile")).toBeFocused();
   await button("Edit profile").click();
   await expect(page.getByRole("heading", { name: "Edit Clips" })).toBeVisible();
   await expect(clipRange).toHaveValue("00:15-01:05");
@@ -157,6 +210,7 @@ test("creates, edits, and applies a reusable download profile", async ({ page, d
   await container.selectOption("webm");
   await button("Save profile").click();
   await expect(page.getByText("webm · ~/Clips")).toBeVisible();
+  await expect(button("Edit profile")).toBeFocused();
   expect(calls.filter(({ op }) => op === "profile_save")).toEqual([
     { op: "profile_save", name: "Clips", options: expect.objectContaining({ container: "mp4", section: "*00:15-01:05", output_dir: destination }) },
     { op: "profile_save", name: "Clips", options: expect.objectContaining({ container: "webm", section: "*00:15-01:05", output_dir: destination }) },
@@ -169,6 +223,49 @@ test("creates, edits, and applies a reusable download profile", async ({ page, d
   await expect(page.getByText("Job 1 · ~/Clips", { exact: true })).toBeVisible();
   expect(calls.at(-1)).toMatchObject({ op: "enqueue", profile: "Clips" });
   expect(calls.at(-1)).not.toHaveProperty("disable_audio_extraction");
+});
+
+test("resets a destination override in both downloads and saved profiles", async ({ page, desktop }) => {
+  const { state, handlers, calls } = desktop;
+  const source = "https://media.example.test/track";
+  const override = "/fixture/Temporary";
+  const profileDestination = "/fixture/Archive";
+  state.profiles.push({ name: "Archive", options: { output_dir: profileDestination } });
+  handlers.set("choose_directory", () => override);
+  handlers.set("enqueue", () => ({ id: 1 }));
+  handlers.set("profile_save", profile => { state.profiles = [profile]; });
+
+  const downloads = page.locator("#composer");
+  const chooseDestination = downloads.getByRole("button", { name: "Choose destination" });
+  const resetDestination = downloads.getByRole("button", { name: "Reset destination" });
+  await downloads.getByRole("combobox", { name: "Profile", exact: true }).selectOption("Archive");
+  await expect(resetDestination).toBeHidden();
+  await chooseDestination.click();
+  await expect(downloads.getByText(override, { exact: true })).toBeVisible();
+  await resetDestination.press("Enter");
+  await expect(chooseDestination).toBeFocused();
+  await expect(resetDestination).toBeHidden();
+  await expect(downloads.getByText("Profile or default destination", { exact: true })).toBeVisible();
+
+  await downloads.getByLabel("Source", { exact: true }).fill(source);
+  await downloads.getByRole("button", { name: "Add to queue" }).click();
+  await expect(page.getByRole("status")).toHaveText("Added to queue.");
+  expect(calls.at(-1)).toMatchObject({ op: "enqueue", profile: "Archive", source });
+  expect(calls.at(-1).options).not.toHaveProperty("output_dir");
+
+  await page.getByRole("button", { name: "Profiles", exact: true }).click();
+  await page.getByRole("button", { name: "Edit profile" }).click();
+  const editor = page.locator("#profile-editor");
+  await expect(editor.getByText(profileDestination, { exact: true })).toBeVisible();
+  const resetProfileDestination = editor.getByRole("button", { name: "Reset destination" });
+  await resetProfileDestination.press("Enter");
+  await expect(editor.getByRole("button", { name: "Choose destination" })).toBeFocused();
+  await expect(editor.getByText("Default destination", { exact: true })).toBeVisible();
+  await expect(resetProfileDestination).toBeHidden();
+  await editor.getByRole("button", { name: "Save profile" }).click();
+  await expect(page.getByRole("status")).toHaveText("Profile saved.");
+  expect(calls.at(-1)).toMatchObject({ op: "profile_save", name: "Archive" });
+  expect(calls.at(-1).options).not.toHaveProperty("output_dir");
 });
 
 test("preserves a stored profile name and formats when editing another setting", async ({ page, desktop }) => {
