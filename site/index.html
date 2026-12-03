@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Allonsy is a local video and audio downloader with a macOS desktop app and a Zig CLI for macOS and Linux.">
+  <meta name="theme-color" content="#101516">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Allonsy | Video you can keep">
+  <meta property="og:description" content="Inspect formats, queue downloads, and keep the files. A macOS app and a Zig CLI with one shared queue.">
+  <meta property="og:image" content="https://allonsy.download/assets/downloads.png">
+  <link rel="canonical" href="https://allonsy.download/">
+  <link rel="icon" type="image/png" href="assets/allonsy-mark.png">
+  <link rel="stylesheet" href="assets/brand.css">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+  <title>Allonsy | Video you can keep</title>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="masthead-inner wrap">
+      <a class="wordmark" href="./" aria-label="Allonsy home">
+        <img src="assets/allonsy-mark.png" width="36" height="36" alt="">
+        <span>ALLONSY</span>
+      </a>
+      <nav aria-label="Main navigation">
+        <a href="#desktop">Desktop</a>
+        <a href="#terminal">CLI</a>
+        <a href="https://github.com/paulbalaji/allonsy">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero wrap" aria-labelledby="intro-title">
+      <div class="hero-intro">
+        <h1 id="intro-title">Video you<br> can <em>keep.</em></h1>
+        <p>Download video and audio to your own folders. Choose formats, run a queue, and find the finished files from the desktop app or the terminal.</p>
+        <a class="primary-link" href="#install">Get started</a>
+        <p class="platforms">Desktop on macOS<br>CLI on macOS and Linux</p>
+      </div>
+      <figure class="hero-shot screenshot">
+        <img src="assets/downloads.png" width="2180" height="1500" alt="Allonsy Downloads shows queued and completed jobs alongside a failed job with Retry and View log controls.">
+        <figcaption><span>Downloads · Sample jobs</span><a href="assets/downloads.png" aria-label="Full-size Downloads screenshot">Full size</a></figcaption>
+      </figure>
+    </section>
+
+    <section id="desktop" class="workflow chapter wrap" aria-labelledby="desktop-title">
+      <div class="chapter-head">
+        <h2 id="desktop-title">From a link<br> to your library.</h2>
+        <p>Inspect what’s available, choose what to keep, then let the queue do the work.</p>
+      </div>
+      <dl class="workflow-list">
+        <div>
+          <dt>Inspect</dt>
+          <dd>See available formats before downloading. Pick a specific one or keep the best available video and audio streams together in an MKV.</dd>
+        </div>
+        <div>
+          <dt>Queue</dt>
+          <dd>Batch downloads, follow progress, and open the log or retry a failed job. Save a profile for settings you reuse.</dd>
+        </div>
+        <div>
+          <dt>Find</dt>
+          <dd>Search completed downloads and open the file or show it in Finder. Check saved channel and playlist subscriptions for new media.</dd>
+        </div>
+      </dl>
+    </section>
+
+    <section id="terminal" class="shared chapter wrap" aria-labelledby="terminal-title">
+      <div class="shared-intro">
+        <h2 id="terminal-title">One queue.<br> Two ways in.</h2>
+        <p>The desktop app and the Zig CLI share jobs, profiles, subscriptions, and the library. Add a job in one interface and pick it up in the other.</p>
+        <div class="terminal" aria-label="Example queue commands">
+          <div class="terminal-bar">Terminal</div>
+          <pre tabindex="0"><code><span aria-hidden="true">$ </span>allonsy queue add VIDEO_ID
+<span aria-hidden="true">$ </span>allonsy queue run
+<span aria-hidden="true">$ </span>allonsy library list</code></pre>
+        </div>
+        <p class="example-note">Replace <code>VIDEO_ID</code> with a YouTube video ID or a quoted URL.</p>
+        <a class="text-link" href="https://github.com/paulbalaji/allonsy/blob/main/README.md#cli-examples">See CLI examples</a>
+      </div>
+      <figure class="library-shot screenshot">
+        <img src="assets/library.png" width="2180" height="1500" loading="lazy" alt="A searchable library of downloaded video and audio files, with controls to open each file or show it in Finder.">
+        <figcaption><span>Sample files in Library</span><a href="assets/library.png" aria-label="Full-size Library screenshot">Full size</a></figcaption>
+      </figure>
+    </section>
+
+    <section id="install" class="install" aria-labelledby="install-title">
+      <div class="install-inner chapter wrap">
+        <div class="chapter-head">
+          <h2 id="install-title">Get started.</h2>
+          <p>The desktop app is built from source on Apple Silicon and Intel Macs. The CLI also builds on Linux.</p>
+          <a class="text-link" href="https://github.com/paulbalaji/allonsy/releases/latest">Latest release</a>
+        </div>
+        <div class="install-options">
+          <div class="install-option">
+            <h3>macOS CLI</h3>
+            <p>Install <a href="https://brew.sh/">Homebrew</a>, then run the installer. Open a fresh terminal to use <code>allonsy</code>.</p>
+            <div class="terminal">
+              <div class="terminal-bar"><span>Install CLI</span><button type="button" data-copy="mac-commands" hidden>Copy commands</button></div>
+              <pre tabindex="0" aria-label="macOS CLI install commands"><code id="mac-commands">git clone https://github.com/paulbalaji/allonsy.git
+cd allonsy
+./install.sh</code></pre>
+            </div>
+          </div>
+          <div class="install-option">
+            <h3>macOS desktop</h3>
+            <p>After running the installer, put Zig 0.15.2 on your <code>PATH</code> and install the Xcode Command Line Tools. Run from the checkout.</p>
+            <div class="terminal">
+              <div class="terminal-bar"><span>Build and open</span><button type="button" data-copy="desktop-commands" hidden>Copy commands</button></div>
+              <pre tabindex="0" aria-label="macOS desktop build commands"><code id="desktop-commands">bash desktop/build.sh
+open zig-out/Allonsy.app</code></pre>
+            </div>
+            <a class="text-link" href="https://github.com/paulbalaji/allonsy/blob/main/README.md#open-the-desktop-app">Desktop prerequisites</a>
+          </div>
+          <div class="install-option">
+            <h3>Linux CLI</h3>
+            <p>Build with Zig 0.15.2 and install yt-dlp, FFmpeg, ffprobe, and Deno on your <code>PATH</code>.</p>
+            <a class="text-link" href="https://github.com/paulbalaji/allonsy/blob/main/README.md#build-and-test-from-source">Linux build instructions</a>
+          </div>
+        </div>
+        <p id="copy-status" class="visually-hidden" role="status"></p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <a class="wordmark" href="./" aria-label="Allonsy home"><img src="assets/allonsy-mark.png" width="36" height="36" alt=""><span>ALLONSY</span></a>
+      <p>Built with Zig, yt-dlp, and FFmpeg.</p>
+      <nav aria-label="Project links">
+        <a href="https://github.com/paulbalaji/allonsy">Source</a>
+        <a href="https://github.com/paulbalaji/allonsy/releases">Releases</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

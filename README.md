@@ -3,6 +3,7 @@
 Download the best available video and audio and save the original streams as
 MKV. The macOS app and Zig CLI share one queue, library, and set of download
 profiles. Allonsy uses FFmpeg and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+See the [Allonsy website](https://allonsy.download/) for the desktop and CLI walkthrough.
 
 [![Allonsy Downloads view with a queued job, a retryable failure, and completed files](docs/downloads.png)](#quick-start)
 
@@ -234,7 +235,8 @@ python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy.app/Contents/MacOS/
 ```
 
 The headless WebKit suite exercises the desktop UI with a simulated native
-bridge. Run it on macOS or supported Linux distributions with Node.js 24.
+bridge and checks the packaged landing page. Run it on macOS or supported Linux
+distributions with Node.js 24.
 
 ```shell
 npm ci --prefix tests/ui
@@ -244,6 +246,16 @@ npm test --prefix tests/ui
 
 On Linux, add `--with-deps` to the Playwright install command if you need the
 WebKit system libraries.
+
+To build and preview the landing page, run these commands from the checkout.
+The site build copies the same brand assets used by the desktop bundle.
+
+```shell
+bash site/build.sh
+python3 -m http.server 8765 --bind 127.0.0.1 --directory site/dist
+```
+
+Open `http://127.0.0.1:8765` in a browser.
 
 ## Playback
 

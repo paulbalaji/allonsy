@@ -57,7 +57,7 @@ pub const help = wordmark ++ "\n" ++ usage ++
     \\
 ++ download_options_help;
 
-pub const version = "Allonsy 3.0.0\n";
+pub const version = "Allonsy 3.0.1\n";
 
 pub const DownloadRequest = struct {
     sources: []const []const u8,

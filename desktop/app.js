@@ -99,11 +99,15 @@ function row(title, detail) {
   return { item, text, actions };
 }
 
+function rowControl(list, key) {
+  return $$("[data-control]", list).find(control => control.dataset.control === key);
+}
+
 function rows(selector, children, empty) {
   const list = $(selector);
   const focused = list.contains(document.activeElement) ? document.activeElement.dataset.control : null;
   list.replaceChildren(...(children.length ? children : [element("div", "empty", empty)]));
-  if (focused) $$("[data-control]", list).find(el => el.dataset.control === focused)?.focus({ preventScroll: true });
+  if (focused) rowControl(list, focused)?.focus({ preventScroll: true });
 }
 
 function fileName(path) {
@@ -138,24 +142,29 @@ function render() {
     const extra = job.sources.length > 1 ? ` · +${job.sources.length - 1} sources` : "";
     const destination = job.options.output_dir ? ` · ${compactPath(job.options.output_dir)}` : "";
     const item = row(title, `Job ${job.id}${extra}${destination}`);
+    item.item.classList.add("queue-row");
     const statuses = { queued: "Queued", running: "Running", complete: "Complete", failed: "Failed" };
     const interrupted = job.status === "running" && !snapshot.worker_active;
     const jobStatus = interrupted ? "failed" : job.status;
+    item.item.dataset.status = jobStatus;
     const status = interrupted ? "Interrupted" : progress == null ? statuses[jobStatus] : `Running · ${Math.round(progress)}%`;
-    item.actions.append(element("span", `status ${jobStatus}`, status));
+    item.actions.before(element("span", `status ${jobStatus}`, status));
     if (jobStatus === "running") {
       const bar = element("progress");
       bar.max = 100;
       if (progress != null) bar.value = progress;
       bar.setAttribute("aria-label", `Download progress for job ${job.id}`);
-      item.text.append(bar);
+      item.item.prepend(bar);
     }
     if (output.length === 1) item.actions.append(button("Open file", () => command("open", { id: output[0].id }), { key: `open-${job.id}` }));
     if (output.length > 1) item.actions.append(button("View files", () => {
-      $("#search").value = "";
+      const search = $("#search");
+      search.value = "";
+      renderLibrary();
       goTo("library");
+      search.focus();
     }, { key: `library-${job.id}` }));
-    if (jobStatus !== "queued") item.actions.append(button("View log", () => showLog(job.id), { key: `log-${job.id}` }));
+    if (jobStatus !== "queued") item.actions.append(button("View log", () => showLog(job.id, { opening: true }), { key: `log-${job.id}` }));
     if (jobStatus === "failed") item.actions.append(button("Retry", () => run("retry", { id: job.id }), { disabled: busy, key: `retry-${job.id}` }));
     if (jobStatus !== "running") item.actions.append(button("Remove", () => command("remove", { id: job.id }), { key: `remove-${job.id}` }));
     return item.item;
@@ -206,8 +215,10 @@ function renderLibrary() {
 
 function showDestination(form, value = "") {
   form.dataset.destination = value;
-  $("[data-destination]", form).textContent = value || "Default destination";
-  $("[data-destination]", form).title = value;
+  const caption = $("[data-destination]", form);
+  caption.textContent = value || (form === composer ? "Profile or default destination" : "Default destination");
+  caption.title = value;
+  $("[data-reset-directory]", form).hidden = !value;
 }
 
 function getOptions(form) {
@@ -254,15 +265,23 @@ function editProfile(profile) {
   profileEditor.scrollIntoView({ block: "nearest" });
 }
 
-async function showLog(id) {
+function closeProfileEditor() {
+  const name = profileEditor.dataset.profileName;
+  const edit = name === undefined ? null : rowControl($("#profile-list"), `edit-${name}`);
+  profileEditor.hidden = true;
+  (edit ?? $("#new-profile")).focus();
+}
+
+async function showLog(id, { opening = false } = {}) {
   currentLog = id;
   try {
     const text = await request("log", { id });
     if (currentLog !== id) return;
-    $("#log-title").textContent = `Job ${id} log`;
+    const title = $("#log-title");
+    title.textContent = `Job ${id} log`;
     $("#log-lines").textContent = text || "No log output yet.";
     $("#log").hidden = false;
-    $("#log").scrollIntoView({ block: "nearest" });
+    if (opening) title.focus();
   } catch (error) {
     notify(error.message ?? String(error), true);
   }
@@ -280,6 +299,11 @@ function goTo(page) {
 }
 
 let inspectedSource = "";
+function closeInspection() {
+  $("#inspection").hidden = true;
+  $("#inspect").focus();
+}
+
 function selectFormat(format) {
   const audioOnly = format.vcodec === "none" && format.acodec !== "none";
   const videoOnly = format.acodec === "none" && format.vcodec !== "none";
@@ -287,18 +311,23 @@ function selectFormat(format) {
   $("[data-option=audio_format]", composer).value = audioOnly ? "best" : "";
   $("#selected-format").textContent = `Selected format ${format.format_id}`;
   $("#selected-format").hidden = false;
-  $("#inspection").hidden = true;
+  closeInspection();
 }
 
 for (const form of [composer, profileEditor]) {
   $("[data-options]", form).append($("#options-template").content.cloneNode(true));
-  $("[data-choose-directory]", form).addEventListener("click", async () => {
+  const chooseDirectory = $("[data-choose-directory]", form);
+  chooseDirectory.addEventListener("click", async () => {
     try {
       const path = await request("choose_directory");
       if (path) showDestination(form, path);
     } catch (error) {
       notify(error.message ?? String(error), true);
     }
+  });
+  $("[data-reset-directory]", form).addEventListener("click", () => {
+    showDestination(form);
+    chooseDirectory.focus();
   });
 }
 const audioExtraction = $("[data-option=audio_format]", composer);
@@ -328,7 +357,8 @@ $("#inspect").addEventListener("click", async () => {
     const media = await request("inspect", { source });
     if ($("#source").value.trim() !== source) return;
     inspectedSource = source;
-    $("#inspection-title").textContent = media.title || "Available formats";
+    const title = $("#inspection-title");
+    title.textContent = media.title || "Available formats";
     $("#inspection-source").textContent = `${media.formats.length} formats`;
     rows("#format-list", [...media.formats].reverse().map(format => {
       const detail = [format.format_note, format.fps && `${format.fps} fps`, format.vcodec !== "none" && format.vcodec, format.acodec !== "none" && format.acodec].filter(Boolean).join(" · ");
@@ -337,7 +367,7 @@ $("#inspect").addEventListener("click", async () => {
       return item.item;
     }), "No formats available.");
     $("#inspection").hidden = false;
-    $("#inspection").scrollIntoView({ block: "nearest" });
+    title.focus();
   } catch (error) {
     notify(error.message ?? String(error), true);
   } finally {
@@ -345,7 +375,7 @@ $("#inspect").addEventListener("click", async () => {
     $("#inspect").textContent = "Inspect formats";
   }
 });
-$("#close-inspection").addEventListener("click", () => { $("#inspection").hidden = true; });
+$("#close-inspection").addEventListener("click", closeInspection);
 composer.addEventListener("submit", async event => {
   event.preventDefault();
   const source = composer.elements.namedItem("source");
@@ -362,17 +392,22 @@ composer.addEventListener("submit", async event => {
 });
 $("#run-queue").addEventListener("click", () => run("run", {}));
 $("#refresh-log").addEventListener("click", () => showLog(currentLog));
-$("#close-log").addEventListener("click", () => { currentLog = null; $("#log").hidden = true; });
+$("#close-log").addEventListener("click", () => {
+  const opener = rowControl($("#jobs"), `log-${currentLog}`) ?? $("#source");
+  currentLog = null;
+  $("#log").hidden = true;
+  opener.focus();
+});
 
 $("#new-profile").addEventListener("click", () => editProfile());
-$("#cancel-profile").addEventListener("click", () => { profileEditor.hidden = true; });
+$("#cancel-profile").addEventListener("click", closeProfileEditor);
 profileEditor.addEventListener("submit", async event => {
   event.preventDefault();
   const submit = $("[type=submit]", profileEditor);
   const name = profileEditor.dataset.profileName ?? profileEditor.elements.namedItem("name").value.trim();
   if (!name && profileEditor.dataset.profileName === undefined) return notify("Enter a name.", true);
   submit.disabled = true;
-  if (await command("profile_save", { name, options: getOptions(profileEditor) }, "Profile saved.")) profileEditor.hidden = true;
+  if (await command("profile_save", { name, options: getOptions(profileEditor) }, "Profile saved.")) closeProfileEditor();
   submit.disabled = false;
 });
 

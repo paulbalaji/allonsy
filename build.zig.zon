@@ -1,6 +1,6 @@
 .{
     .name = .allonsy,
-    .version = "3.0.0",
+    .version = "3.0.1",
     .fingerprint = 0x9f9e2f90b927c275,
     .minimum_zig_version = "0.15.2",
     .paths = .{ "build.zig", "build.zig.zon", "src", "desktop", "tests", "LICENSE" },

@@ -6,6 +6,7 @@ const resources = new Map([
   ["/index.html", "index.html"],
   ["/app.js", "app.js"],
   ["/app.css", "app.css"],
+  ["/brand.css", "assets/brand.css"],
   ["/allonsy-mark.png", "assets/allonsy-mark.png"],
   ["/navigation-icons.png", "assets/navigation-icons.png"],
   ["/doto-allonsy.woff2", "assets/doto-allonsy.woff2"],
