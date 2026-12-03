@@ -3,6 +3,12 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      sign_windows:
+        description: Sign the Windows package using the configured Artifact Signing profile
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,19 +46,19 @@ jobs:
           bash desktop/build.sh
           zig test -target native-macos.11.0 -lc src/desktop.zig
           python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy.app/Contents/MacOS/allonsy-engine
-          XDG_STATE_HOME="$(mktemp -d)" zig-out/Allonsy.app/Contents/MacOS/Allonsy --smoke-test
+          python3 tests/player.py zig-out/Allonsy.app/Contents/MacOS/allonsy-engine zig-out/Allonsy.app/Contents/MacOS/Allonsy
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libwebkit2gtk-4.1-dev xvfb xauth
+          sudo apt-get install --no-install-recommends -y libwebkit2gtk-4.1-dev gstreamer1.0-plugins-good xvfb xauth ffmpeg
       - name: Build and test Linux desktop app
         if: runner.os == 'Linux'
         run: |
           bash desktop/build.sh
           zig test -lc src/desktop.zig
-          python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy/allonsy-engine
-          XDG_STATE_HOME="$(mktemp -d)" timeout 30s xvfb-run -a zig-out/Allonsy/Allonsy --smoke-test
+          ALLONSY_TEST_FFPROBE=1 python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy/allonsy-engine
+          xvfb-run -a python3 tests/player.py zig-out/Allonsy/allonsy-engine zig-out/Allonsy/Allonsy
       - name: Package desktop and CLI
         id: package
         shell: bash
@@ -111,28 +117,111 @@ jobs:
           zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
           ./desktop/build.ps1
           zig build-exe tests/windows-downloader.zig -target x86_64-windows-gnu -lc -O ReleaseSafe '-femit-bin=zig-out/windows-downloader.exe'
+      - name: Validate dependency setup script
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path desktop/setup-windows.ps1), [ref]$tokens, [ref]$errors)
+          if ($errors) { throw ($errors -join "`n") }
+      - name: Install FFmpeg and ffprobe for media tests
+        run: |
+          $version = '2026-11-30-git-b26a28e9f1'
+          $name = "ffmpeg-$version-essentials_build"
+          $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/GyanD/codexffmpeg/releases/download/$version/$name.zip" -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne '86124576c8498f2d6d908ef7718c83d38e10731532d6eb64650de72400d22c3f') {
+            throw 'FFmpeg download checksum mismatch.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP "$name/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Test Windows queue and shared state
         run: |
+          $env:ALLONSY_TEST_FFPROBE = '1'
           python tests/desktop.py zig-out/bin/allonsy.exe zig-out/Allonsy/allonsy-engine.exe
           python tests/windows.py zig-out/bin/allonsy.exe zig-out/Allonsy/allonsy-engine.exe zig-out/windows-downloader.exe
       - name: Launch WebView2 desktop app
         timeout-minutes: 2
         run: |
-          $env:XDG_STATE_HOME = Join-Path $env:RUNNER_TEMP 'allonsy-desktop-smoke'
-          $app = Start-Process zig-out/Allonsy/Allonsy.exe --smoke-test -PassThru
-          if (!$app.WaitForExit(45000)) { $app.Kill(); throw 'Allonsy WebView2 smoke test timed out' }
-          if ($app.ExitCode -ne 0) { throw 'Allonsy WebView2 smoke test failed' }
+          python tests/player.py zig-out/Allonsy/allonsy-engine.exe zig-out/Allonsy/Allonsy.exe
       - name: Package desktop and CLI
         run: |
           New-Item -Type Directory zig-out/Allonsy/cli
           Copy-Item zig-out/bin/allonsy.exe zig-out/Allonsy/cli/
           Copy-Item LICENSE zig-out/Allonsy/
+          Copy-Item desktop/setup-windows.ps1 zig-out/Allonsy/
           Compress-Archive -Path zig-out/Allonsy -DestinationPath zig-out/allonsy-windows-x86_64.zip
       - name: Upload package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: allonsy-windows-x86_64
           path: zig-out/allonsy-windows-x86_64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  windows-signing:
+    if: github.event_name == 'workflow_dispatch' && inputs.sign_windows && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: [validate, desktop-ui, windows-desktop, shellcheck]
+    runs-on: windows-2025
+    environment: windows-signing
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - name: Check signing configuration
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          $required = 'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'ARTIFACT_SIGNING_ENDPOINT', 'ARTIFACT_SIGNING_ACCOUNT', 'ARTIFACT_SIGNING_PROFILE'
+          $missing = $required.Where({ [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          if ($missing.Count) { throw "Configure the windows-signing environment variables $($missing -join ', ')." }
+      - name: Download the tested Windows package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: allonsy-windows-x86_64
+          path: candidate
+      - name: Extract package
+        run: Expand-Archive -LiteralPath candidate/allonsy-windows-x86_64.zip -DestinationPath signed
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign Allonsy executables
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\signed\Allonsy\Allonsy.exe
+            ${{ github.workspace }}\signed\Allonsy\Allonsy.dll
+            ${{ github.workspace }}\signed\Allonsy\allonsy-engine.exe
+            ${{ github.workspace }}\signed\Allonsy\cli\allonsy.exe
+            ${{ github.workspace }}\signed\Allonsy\setup-windows.ps1
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify signatures and package
+        run: |
+          $files = 'signed/Allonsy/Allonsy.exe', 'signed/Allonsy/Allonsy.dll', 'signed/Allonsy/allonsy-engine.exe', 'signed/Allonsy/cli/allonsy.exe', 'signed/Allonsy/setup-windows.ps1'
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {
+              throw "Missing valid timestamped signature for $file ($($signature.Status))."
+            }
+          }
+          Compress-Archive -Path signed/Allonsy -DestinationPath allonsy-windows-x86_64-signed.zip
+      - name: Upload signed Windows package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: allonsy-windows-x86_64-signed
+          path: allonsy-windows-x86_64-signed.zip
           if-no-files-found: error
           compression-level: 0
 

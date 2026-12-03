@@ -75,6 +75,7 @@ fn run(allocator: std.mem.Allocator, stdout: *std.Io.Writer, stderr: *std.Io.Wri
 test {
     _ = cli;
     _ = download;
+    _ = @import("library.zig");
     _ = paths;
     _ = workflow;
     _ = @import("state.zig");

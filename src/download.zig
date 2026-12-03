@@ -79,6 +79,13 @@ pub fn findFfmpeg(allocator: Allocator, env: *const std.process.EnvMap, stderr: 
     }, searchPath(env), stderr);
 }
 
+pub fn findFfprobe(allocator: Allocator, env: *const std.process.EnvMap, stderr: *std.Io.Writer) ![]const u8 {
+    return requireProgram(allocator, "ffprobe", &.{
+        "/opt/homebrew/bin/ffprobe",
+        "/usr/local/bin/ffprobe",
+    }, searchPath(env), stderr);
+}
+
 fn searchPath(env: *const std.process.EnvMap) []const u8 {
     return env.get("PATH") orelse if (builtin.os.tag == .windows) "" else "/bin:/usr/bin";
 }
@@ -319,6 +326,7 @@ pub fn inspect(allocator: Allocator, env: *const std.process.EnvMap, programs: P
     var child_env = try childEnvironment(allocator, env, options.cookies_browser != null);
     defer child_env.deinit();
     const argv = try commandArgs(allocator, programs, "", &.{source}, options, null, &child_env);
+    const limit = 16 * 1024 * 1024;
     if (builtin.os.tag == .windows) {
         var child = std.process.Child.init(argv, allocator);
         child.env_map = &child_env;
@@ -331,15 +339,67 @@ pub fn inspect(allocator: Allocator, env: *const std.process.EnvMap, programs: P
         var stderr: std.ArrayList(u8) = .empty;
         defer stderr.deinit(allocator);
         try child.spawn();
-        errdefer _ = child.kill() catch {};
-        try child.collectOutput(allocator, &stdout, &stderr, 16 * 1024 * 1024);
+        child.collectOutput(allocator, &stdout, &stderr, limit) catch |err| {
+            _ = child.kill() catch {};
+            return err;
+        };
+        const term = try child.wait();
+        const stdout_bytes = try stdout.toOwnedSlice(allocator);
+        errdefer allocator.free(stdout_bytes);
         return .{
-            .term = try child.wait(),
-            .stdout = try stdout.toOwnedSlice(allocator),
+            .term = term,
+            .stdout = stdout_bytes,
             .stderr = try stderr.toOwnedSlice(allocator),
         };
     }
-    return std.process.Child.run(.{ .allocator = allocator, .argv = argv, .env_map = &child_env, .max_output_bytes = 16 * 1024 * 1024 });
+    return std.process.Child.run(.{ .allocator = allocator, .argv = argv, .env_map = &child_env, .max_output_bytes = limit });
+}
+
+pub fn probeMedia(allocator: Allocator, env: *const std.process.EnvMap, stderr: *std.Io.Writer, path: []const u8) ![]u8 {
+    const ffprobe = try findFfprobe(allocator, env, stderr);
+    const Deadline = struct {
+        timer: std.time.Timer,
+
+        fn read(context: *const anyopaque) !?Interruption {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            var timer = self.timer;
+            return if (timer.read() >= 15 * std.time.ns_per_s) .cancel else null;
+        }
+    };
+    const buffer = try allocator.alloc(u8, 2 * 1024 * 1024);
+    defer allocator.free(buffer);
+    var output = std.Io.Writer.fixed(buffer);
+    var diagnostics: std.Io.Writer.Discarding = .init(&.{});
+    const deadline: Deadline = .{ .timer = try std.time.Timer.start() };
+    var stopped: ?Interruption = null;
+    var key: [16]u8 = undefined;
+    std.crypto.random.bytes(&key);
+    const process_group = std.fmt.bytesToHex(key, .lower);
+    const status = try runHook(allocator, env, &.{
+        ffprobe,
+        "-v",
+        "error",
+        "-max_alloc",
+        "134217728",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,mpeg,mpegts,flv,ogg,mp3,wav,flac,aac,aiff,ape,amr,ac3,dsf,tta,wv",
+        "-show_entries",
+        "format=format_name,duration,bit_rate:format_tags=title,artist,album,genre,date:stream=index,codec_type,codec_name,width,height,sample_rate,channels:stream_tags=language,title:chapter=start_time,end_time:chapter_tags=title",
+        "-of",
+        "json",
+        "-i",
+        path,
+    }, &output, .{
+        .log = &diagnostics.writer,
+        .stderr = &diagnostics.writer,
+        .results_path = "",
+        .process_group_key = &process_group,
+        .control = .{ .context = &deadline, .read = Deadline.read, .applied = &stopped },
+    });
+    if (status != 0 or stopped != null) return error.MediaProbeFailed;
+    return allocator.dupe(u8, output.buffered());
 }
 
 pub fn run(

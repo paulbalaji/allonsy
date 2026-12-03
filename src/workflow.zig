@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cli = @import("cli.zig");
 const download = @import("download.zig");
+const media_library = @import("library.zig");
 const paths = @import("paths.zig");
 const state = @import("state.zig");
 const windows = @import("windows.zig");
@@ -73,7 +74,7 @@ pub const App = struct {
         const runner = try self.runnerLock();
         defer runner.close();
         const id = try self.enqueue(request);
-        return self.runJobs(runner, &.{id});
+        return self.runJobs(runner, &.{id}, null);
     }
 
     pub fn enqueue(self: App, request: cli.DownloadRequest) !u64 {
@@ -278,15 +279,15 @@ pub const App = struct {
     pub fn runQueue(self: App, id: ?u64) !u8 {
         const runner = try self.runnerLock();
         defer runner.close();
-        if (id) |selected| return self.runJobs(runner, &.{selected});
-        return self.runJobs(runner, null);
+        if (id) |selected| return self.runJobs(runner, &.{selected}, null);
+        return self.runJobs(runner, null, null);
     }
 
-    fn runJobs(self: App, runner: fs.File, requested: ?[]const u64) !u8 {
+    fn runJobs(self: App, runner: fs.File, requested: ?[]const u64, programs: ?download.Programs) !u8 {
         const ids = try self.pendingJobs(requested);
         if (ids.len == 0) return 0;
 
-        const tools = try download.findPrograms(self.allocator, self.env, self.home, self.stderr);
+        const tools = programs orelse try download.findPrograms(self.allocator, self.env, self.home, self.stderr);
         worker_signal.store(0, .monotonic);
         const signals = try WorkerSignals.install();
         defer signals.restore();
@@ -542,7 +543,13 @@ pub const App = struct {
             const runner = try self.runnerLock();
             defer runner.close();
             const ids = try self.scheduleSubscriptions(command.run);
-            return self.runJobs(runner, ids);
+            return self.runJobs(runner, ids, null);
+        }
+        if (command == .reconcile) {
+            const runner = try self.runnerLock();
+            defer runner.close();
+            const reconciliation = try self.enqueueReconciliation(command.reconcile);
+            return self.runJobs(runner, &.{reconciliation.id}, reconciliation.programs);
         }
         const guard = try self.store.lock();
         defer guard.close();
@@ -580,9 +587,25 @@ pub const App = struct {
                 data.subscriptions.items[index].enabled = request.enabled;
                 try self.store.save(data);
             },
-            .run => unreachable,
+            .run, .reconcile => unreachable,
         }
         return 0;
+    }
+
+    fn enqueueReconciliation(self: App, name: []const u8) !struct { id: u64, programs: download.Programs } {
+        const guard = try self.store.lock();
+        defer guard.close();
+        var data = try self.store.load(self.allocator);
+        const index = indexOfName(state.Subscription, data.subscriptions.items, name) orelse
+            return self.report("Subscription '{s}' does not exist", .{name});
+        const entry = data.subscriptions.items[index];
+        if (!entry.enabled) return self.report("Enable checks for subscription '{s}' first", .{name});
+        const sources = try self.allocator.dupe([]const u8, &.{entry.source});
+        const options = try self.jobOptions(data, entry.profile, sources, .{ .playlist = true });
+        const programs = try download.findPrograms(self.allocator, self.env, self.home, self.stderr);
+        const id = try self.addJob(&data, sources, options);
+        try self.store.save(data);
+        return .{ .id = id, .programs = programs };
     }
 
     pub fn setAutomaticChecks(self: App, enabled: bool) !void {
@@ -661,6 +684,9 @@ pub const App = struct {
     pub fn library(self: App, command: cli.LibraryAction) !u8 {
         switch (command) {
             .export_json => try writeJson(self.stdout, try self.libraryDocument()),
+            .metrics => try writeJson(self.stdout, try self.libraryMetrics()),
+            .metadata => |id| try writeJson(self.stdout, try self.libraryMetadata(id)),
+            .search_subtitles => |query| try writeJson(self.stdout, try self.searchSubtitles(query)),
             .list => |query| {
                 const guard = try self.store.lock();
                 defer guard.close();
@@ -744,6 +770,42 @@ pub const App = struct {
             },
         }
         return 0;
+    }
+
+    pub fn libraryMetrics(self: App) !media_library.Metrics {
+        const catalog = try self.libraryDocument();
+        return media_library.measure(self.allocator, catalog.media);
+    }
+
+    pub fn searchSubtitles(self: App, query: []const u8) ![]media_library.SubtitleHit {
+        const catalog = try self.libraryDocument();
+        return media_library.searchSubtitles(self.allocator, catalog.media, query);
+    }
+
+    pub fn libraryMetadata(self: App, id: u64) !std.json.Value {
+        const item = try self.mediaItem(id, false);
+        if (!fs.path.isAbsolute(item.path)) return error.MediaProbeFailed;
+        const file = paths.openRegularFile(item.path) catch return error.MediaProbeFailed;
+        defer file.close();
+        const json = download.probeMedia(self.allocator, self.env, self.stderr, item.path) catch return error.MediaProbeFailed;
+        defer self.allocator.free(json);
+        return std.json.parseFromSliceLeaky(std.json.Value, self.allocator, json, .{ .allocate = .alloc_always }) catch return error.MediaProbeFailed;
+    }
+
+    const FileDate = struct { id: u64, modified_at: i64 };
+
+    pub fn libraryDates(self: App) ![]const FileDate {
+        const catalog = try self.libraryDocument();
+        var dates: std.ArrayList(FileDate) = .empty;
+        errdefer dates.deinit(self.allocator);
+        for (catalog.media) |item| {
+            if (!fs.path.isAbsolute(item.path)) continue;
+            const stat = fs.cwd().statFile(item.path) catch continue;
+            if (stat.kind != .file) continue;
+            const seconds = std.math.cast(i64, @divFloor(stat.mtime, std.time.ns_per_s)) orelse continue;
+            try dates.append(self.allocator, .{ .id = item.id, .modified_at = seconds });
+        }
+        return dates.toOwnedSlice(self.allocator);
     }
 
     fn libraryDocument(self: App) !LibraryDocument {
@@ -886,7 +948,7 @@ pub const App = struct {
         try file.sync();
     }
 
-    fn mediaItem(self: App, id: u64, forget: bool) !state.Media {
+    pub fn mediaItem(self: App, id: u64, forget: bool) !state.Media {
         const guard = try self.store.lock();
         defer guard.close();
         var data = try self.store.load(self.allocator);

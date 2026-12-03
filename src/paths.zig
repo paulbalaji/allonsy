@@ -4,6 +4,16 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const path = std.fs.path;
 
+pub fn openRegularFile(absolute_path: []const u8) !std.fs.File {
+    const file = if (builtin.os.tag == .windows)
+        try std.fs.openFileAbsolute(absolute_path, .{})
+    else
+        std.fs.File{ .handle = try std.posix.open(absolute_path, .{ .NONBLOCK = true, .CLOEXEC = true }, 0) };
+    errdefer file.close();
+    if ((try file.stat()).kind != .file) return error.NotRegularFile;
+    return file;
+}
+
 pub fn homeDirectory(allocator: Allocator, env: *const std.process.EnvMap) ![]const u8 {
     if (env.get("HOME")) |home| return home;
     if (builtin.os.tag == .windows) return env.get("USERPROFILE") orelse error.HomeNotFound;

@@ -2,6 +2,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const download = @import("download.zig");
 const paths = @import("paths.zig");
+const player = @import("player.zig");
+
+test {
+    _ = player;
+}
 const state = @import("state.zig");
 const App = @import("workflow.zig").App;
 
@@ -20,6 +25,7 @@ const Request = struct {
         cancel,
         remove,
         log,
+        player_open,
         open,
         reveal,
         profile_save,
@@ -27,11 +33,16 @@ const Request = struct {
         subscription_add,
         subscription_remove,
         subscription_run,
+        subscription_reconcile,
         subscription_auto_check,
         subscription_active,
         convert,
         library_import,
         library_export,
+        library_metrics,
+        library_dates,
+        library_metadata,
+        library_search_subtitles,
         library_favorite,
         library_tags,
         backup_save,
@@ -50,6 +61,8 @@ const Request = struct {
     match_host: ?[]const u8 = null,
     match_url: ?[]const u8 = null,
     every_hours: u32 = 24,
+    player_target: player.Target = .mp4,
+    transcode: bool = false,
     options: download.Options = .{},
     disable_audio_extraction: bool = false,
 };
@@ -78,7 +91,9 @@ pub fn main() void {
     var stdout = std.fs.File.stdout().writerStreaming(&.{});
     var messages: std.Io.Writer.Allocating = .init(allocator);
     defer messages.deinit();
-    run(allocator, &stdout.interface, &messages.writer) catch |err| {
+    const args = std.process.argsAlloc(allocator) catch return;
+    const player_worker = args.len == 2 and std.mem.eql(u8, args[1], "--player-worker");
+    run(allocator, &stdout.interface, &messages.writer, player_worker) catch |err| {
         const details = std.mem.trim(u8, messages.written(), " \r\n\t");
         const message = if (details.len > 0 and std.unicode.utf8ValidateSlice(details)) details else switch (err) {
             error.MissingSource => "Enter a video URL or YouTube video ID.",
@@ -93,15 +108,21 @@ pub fn main() void {
             error.InvalidInterval => "Enter an interval of at least one hour.",
             error.NoFormats => "No downloadable formats were found for this source.",
             error.EmptyPlaylist => "No playlist entries were found for this source.",
+            error.MediaProbeFailed => "Could not read metadata from this media file.",
+            error.InvalidSubtitleQuery => "Enter a subtitle search term under 512 bytes.",
             error.JobFailed => "A job failed. Open its log for details.",
+            error.PreviewMediaUnavailable => "The library file is empty or has moved.",
+            error.PreviewUnsupported => "This file format cannot be played in Allonsy.",
+            error.PlayerUnavailable => "The embedded player could not start.",
             error.OperationFailed => "The operation failed.",
             else => @errorName(err),
         };
         std.json.Stringify.value(.{ .ok = false, .message = message }, .{}, &stdout.interface) catch {};
+        if (player_worker) stdout.interface.writeByte('\n') catch {};
     };
 }
 
-fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.Io.Writer) !void {
+fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.Io.Writer, player_worker: bool) !void {
     var buffer: [4096]u8 = undefined;
     var input = std.fs.File.stdin().readerStreaming(&buffer);
     const body = try input.interface.allocRemaining(allocator, .limited(128 * 1024));
@@ -116,8 +137,18 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
     defer app.store.close();
     app.live_output = false;
 
+    if (player_worker) {
+        if (request.op != .player_open) return error.PlayerUnavailable;
+        return player.serve(app, request.id orelse return error.MissingId, request.player_target, request.transcode, output);
+    }
+
     switch (request.op) {
+        .player_open => try player.open(app, request.id orelse return error.MissingId, request.player_target, request.transcode, output),
         .snapshot => try snapshot(app, output),
+        .library_metrics => try respond(output, try app.libraryMetrics()),
+        .library_dates => try respond(output, try app.libraryDates()),
+        .library_metadata => try respond(output, try app.libraryMetadata(request.id orelse return error.MissingId)),
+        .library_search_subtitles => try respond(output, try app.searchSubtitles(request.source orelse "")),
         .inspect, .inspect_playlist => {
             const source = try required(request.source, error.MissingSource);
             var options = try app.inspectionOptions(source, request.profile, request.options);
@@ -215,6 +246,7 @@ fn act(app: App, request: Request) !void {
         },
         .subscription_remove => try checkStatus(try app.subscription(.{ .remove = request.name orelse return error.MissingName })),
         .subscription_run => if (try app.subscription(.{ .run = request.name }) != 0) return error.JobFailed,
+        .subscription_reconcile => if (try app.subscription(.{ .reconcile = request.name orelse return error.MissingName }) != 0) return error.JobFailed,
         .subscription_auto_check => try app.setAutomaticChecks(request.enabled),
         .subscription_active => try checkStatus(try app.subscription(.{ .active = .{
             .name = request.name orelse return error.MissingName,

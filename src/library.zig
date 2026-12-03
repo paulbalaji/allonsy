@@ -1,0 +1,240 @@
+const std = @import("std");
+const paths = @import("paths.zig");
+const state = @import("state.zig");
+
+const Allocator = std.mem.Allocator;
+const Stat = std.fs.File.Stat;
+
+pub const DuplicateGroup = struct {
+    bytes: u64,
+    ids: []const u64,
+};
+
+pub const Metrics = struct {
+    available: usize = 0,
+    missing: usize = 0,
+    unreadable: usize = 0,
+    bytes: u64 = 0,
+    duplicates: []const DuplicateGroup = &.{},
+};
+
+pub const SubtitleHit = struct {
+    id: u64,
+    track: []const u8,
+    seconds: f64,
+};
+
+pub fn searchSubtitles(allocator: Allocator, items: []const state.Media, query: []const u8) ![]SubtitleHit {
+    const phrase = std.mem.trim(u8, query, " \t\r\n");
+    if (phrase.len == 0 or phrase.len > 512) return error.InvalidSubtitleQuery;
+
+    const Tracks = std.StringHashMapUnmanaged(std.ArrayList(u64));
+    var folders: std.StringHashMapUnmanaged(Tracks) = .empty;
+    for (items) |item| {
+        if (!std.fs.path.isAbsolute(item.path)) continue;
+        const directory = std.fs.path.dirname(item.path) orelse continue;
+        const folder = try folders.getOrPutValue(allocator, directory, .empty);
+        const file = try folder.value_ptr.getOrPutValue(allocator, std.fs.path.stem(item.path), .empty);
+        try file.value_ptr.append(allocator, item.id);
+    }
+
+    var results: std.ArrayList(SubtitleHit) = .empty;
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var iterator = folders.iterator();
+    const buffer = try allocator.alloc(u8, 4 * 1024 * 1024);
+    defer allocator.free(buffer);
+    while (iterator.next()) |folder| {
+        var dir = std.fs.openDirAbsolute(folder.key_ptr.*, .{ .iterate = true }) catch continue;
+        defer dir.close();
+        var entries = dir.iterate();
+        while (entries.next() catch null) |entry| {
+            const extension = std.fs.path.extension(entry.name);
+            if (!std.ascii.eqlIgnoreCase(extension, ".vtt") and !std.ascii.eqlIgnoreCase(extension, ".srt")) continue;
+            if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
+            const stem = std.fs.path.stem(entry.name);
+            const ids = folder.value_ptr.get(stem) orelse folder.value_ptr.get(subtitleLanguageStem(stem) orelse continue) orelse continue;
+            const path = try std.fs.path.join(allocator, &.{ folder.key_ptr.*, entry.name });
+            defer allocator.free(path);
+            const seconds = matchingCaption(path, phrase, buffer) orelse continue;
+            for (ids.items) |id| {
+                const existing = try seen.getOrPut(allocator, id);
+                if (existing.found_existing) continue;
+                try results.append(allocator, .{ .id = id, .track = try allocator.dupe(u8, entry.name), .seconds = seconds });
+            }
+        }
+    }
+    std.mem.sort(SubtitleHit, results.items, {}, struct {
+        fn lessThan(_: void, first: SubtitleHit, second: SubtitleHit) bool {
+            return first.id > second.id;
+        }
+    }.lessThan);
+    return results.toOwnedSlice(allocator);
+}
+
+pub fn subtitleLanguageStem(stem: []const u8) ?[]const u8 {
+    const language = std.fs.path.extension(stem);
+    if (language.len < 3 or language.len > 36) return null;
+    const primary = language[1 .. std.mem.indexOfScalar(u8, language, '-') orelse language.len];
+    if (primary.len < 2 or primary.len > 3) return null;
+    for (primary) |letter| if (!std.ascii.isAlphabetic(letter)) return null;
+    for (language[1..]) |character| {
+        if (!std.ascii.isAlphanumeric(character) and character != '-') return null;
+    }
+    return std.fs.path.stem(stem);
+}
+
+fn matchingCaption(path: []const u8, phrase: []const u8, buffer: []u8) ?f64 {
+    const file = paths.openRegularFile(path) catch return null;
+    defer file.close();
+    const size = file.getEndPos() catch return null;
+    if (size >= buffer.len) return null;
+    const count = file.readAll(buffer[0..@intCast(size)]) catch return null;
+    const text = buffer[0..count];
+    if (!std.unicode.utf8ValidateSlice(text)) return null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var cue: ?f64 = null;
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) {
+            cue = null;
+        } else if (std.mem.indexOf(u8, line, " --> ")) |arrow| {
+            cue = captionSeconds(line[0..arrow]);
+        } else if (cue != null and std.ascii.indexOfIgnoreCase(line, phrase) != null) {
+            return cue;
+        }
+    }
+    return null;
+}
+
+fn captionSeconds(timestamp: []const u8) ?f64 {
+    const decimal = std.mem.indexOfAny(u8, timestamp, ".,") orelse return null;
+    const fraction = timestamp[decimal + 1 ..];
+    if (fraction.len != 3) return null;
+    const millis = std.fmt.parseInt(u32, fraction, 10) catch return null;
+    if (millis > 999) return null;
+    var components = std.mem.splitBackwardsScalar(u8, timestamp[0..decimal], ':');
+    const seconds = std.fmt.parseInt(u32, components.next() orelse return null, 10) catch return null;
+    const minutes = std.fmt.parseInt(u32, components.next() orelse return null, 10) catch return null;
+    const hours = std.fmt.parseInt(u32, components.next() orelse "0", 10) catch return null;
+    if (seconds >= 60 or minutes >= 60 or components.next() != null) return null;
+    const total = @as(u64, hours) * 3600 + minutes * 60 + seconds;
+    return @as(f64, @floatFromInt(total)) + @as(f64, @floatFromInt(millis)) / 1000;
+}
+
+const ObservedFile = struct {
+    item: state.Media,
+    stat: Stat,
+
+    fn stable(self: ObservedFile, stat: Stat) bool {
+        return stat.kind == .file and stat.inode == self.stat.inode and
+            stat.size == self.stat.size and stat.mtime == self.stat.mtime and stat.ctime == self.stat.ctime;
+    }
+
+    fn digest(self: ObservedFile) ![32]u8 {
+        const file = try paths.openRegularFile(self.item.path);
+        defer file.close();
+        if (!self.stable(try file.stat())) return error.FileChanged;
+        var hasher = std.crypto.hash.Blake3.init(.{});
+        var buffer: [64 * 1024]u8 = undefined;
+        var remaining = self.stat.size;
+        while (remaining > 0) {
+            const count = try file.read(buffer[0..@min(buffer.len, remaining)]);
+            if (count == 0) return error.FileChanged;
+            hasher.update(buffer[0..count]);
+            remaining -= count;
+        }
+        if (!self.stable(try file.stat())) return error.FileChanged;
+        var result: [32]u8 = undefined;
+        hasher.final(&result);
+        return result;
+    }
+};
+
+/// The caller owns the allocation arena. Scan the catalog as it existed when
+/// the request started without holding the shared state lock during file I/O.
+pub fn measure(allocator: Allocator, items: []const state.Media) !Metrics {
+    var result: Metrics = .{};
+    var observed: std.ArrayList(ObservedFile) = .empty;
+    var size_counts: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+    defer observed.deinit(allocator);
+    defer size_counts.deinit(allocator);
+    for (items) |item| {
+        if (!std.fs.path.isAbsolute(item.path)) {
+            result.unreadable += 1;
+            continue;
+        }
+        const stat = std.fs.cwd().statFile(item.path) catch |err| {
+            switch (err) {
+                error.FileNotFound, error.NotDir => result.missing += 1,
+                else => result.unreadable += 1,
+            }
+            continue;
+        };
+        if (stat.kind != .file) {
+            result.unreadable += 1;
+            continue;
+        }
+        try observed.append(allocator, .{ .item = item, .stat = stat });
+        const count = try size_counts.getOrPutValue(allocator, stat.size, 0);
+        count.value_ptr.* += 1;
+        result.available += 1;
+        result.bytes += stat.size;
+    }
+
+    const HashKey = struct { bytes: u64, digest: [32]u8 };
+    const Group = struct { bytes: u64, ids: std.ArrayList(u64) = .empty };
+    var by_hash: std.AutoHashMapUnmanaged(HashKey, usize) = .empty;
+    var groups: std.ArrayList(Group) = .empty;
+    defer by_hash.deinit(allocator);
+    defer {
+        for (groups.items) |*group| group.ids.deinit(allocator);
+        groups.deinit(allocator);
+    }
+    for (observed.items) |file| {
+        if (size_counts.get(file.stat.size).? < 2) continue;
+        const digest = file.digest() catch {
+            result.available -= 1;
+            result.bytes -= file.stat.size;
+            result.unreadable += 1;
+            continue;
+        };
+        const match = try by_hash.getOrPut(allocator, .{ .bytes = file.stat.size, .digest = digest });
+        if (!match.found_existing) {
+            match.value_ptr.* = groups.items.len;
+            try groups.append(allocator, .{ .bytes = file.stat.size });
+        }
+        try groups.items[match.value_ptr.*].ids.append(allocator, file.item.id);
+    }
+
+    var duplicates: std.ArrayList(DuplicateGroup) = .empty;
+    for (groups.items) |*group| {
+        if (group.ids.items.len < 2) continue;
+        try duplicates.append(allocator, .{ .bytes = group.bytes, .ids = try group.ids.toOwnedSlice(allocator) });
+    }
+    result.duplicates = try duplicates.toOwnedSlice(allocator);
+    return result;
+}
+
+test "measure uses live sizes and reports only byte-for-byte duplicates" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(.{ .sub_path = "a.mkv", .data = "same" });
+    try temp.dir.writeFile(.{ .sub_path = "b.mkv", .data = "same" });
+    try temp.dir.writeFile(.{ .sub_path = "c.mkv", .data = "diff" });
+    try temp.dir.writeFile(.{ .sub_path = "d.mkv", .data = "different length" });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = try temp.dir.realpathAlloc(allocator, ".");
+    const files = [_][]const u8{ "a.mkv", "b.mkv", "c.mkv", "d.mkv", "missing.mkv" };
+    var items: [files.len]state.Media = undefined;
+    for (&items, files, 1..) |*item, file, id| {
+        item.* = .{ .id = id, .path = try std.fs.path.join(allocator, &.{ root, file }), .bytes = 1 };
+    }
+    const metrics = try measure(allocator, &items);
+    try std.testing.expectEqual(@as(usize, 4), metrics.available);
+    try std.testing.expectEqual(@as(usize, 1), metrics.missing);
+    try std.testing.expectEqual(@as(u64, 28), metrics.bytes);
+    try std.testing.expectEqual(@as(usize, 1), metrics.duplicates.len);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, metrics.duplicates[0].ids);
+}

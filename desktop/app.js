@@ -8,6 +8,8 @@ const profileEditor = $("#profile-editor");
 const subscriptionForm = $("#subscription-form");
 const detailsEditor = $("#library-details-editor");
 const sizeFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const displayOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const fileDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
 let snapshot = { jobs: [], media: [], profiles: [], subscriptions: [], worker_active: false, destination: "~/Movies" };
 let lastSnapshot = "";
 let refreshing = false;
@@ -17,6 +19,13 @@ let pendingLinks = [];
 let converting = false;
 let nextAutomaticCheck = 0;
 let editingFile = null;
+let metadataRequest = 0;
+let usageRequest = 0;
+let trayEnabled = false;
+let lastTrayStatus = "";
+let fileDates = new Map();
+let fileDatesKey = null;
+let pendingFileDatesKey = null;
 
 async function request(op, payload = {}) {
   const message = { op, ...payload };
@@ -139,6 +148,7 @@ function render() {
   $("#default-destination").textContent = compactPath(snapshot.destination);
   $("#default-destination").title = snapshot.destination;
   $("#default-destination").setAttribute("aria-label", snapshot.destination);
+  updateTrayStatus(queued, busy);
   fillProfiles();
 
   const mediaByJob = new Map();
@@ -148,16 +158,20 @@ function render() {
     mediaByJob.get(key).push(file);
   }
   const order = $("#queue-order").value;
-  const orderedJobs = [...snapshot.jobs];
+  const orderedJobs = snapshot.jobs.map(view => {
+    const output = mediaByJob.get(String(view.job.id)) ?? [];
+    const source = view.job.sources[0] ?? `Job ${view.job.id}`;
+    const title = output.length === 1 ? fileName(output[0].path) : source;
+    return { ...view, output, title };
+  });
   if (order === "newest") orderedJobs.reverse();
   if (order === "status") {
     const rank = ["running", "queued", "paused", "failed", "complete", "cancelled"];
     orderedJobs.sort((left, right) => rank.indexOf(left.job.status) - rank.indexOf(right.job.status));
   }
-  const jobs = orderedJobs.map(({ job, progress, playlist_position }) => {
-    const output = mediaByJob.get(String(job.id)) ?? [];
-    const source = job.sources[0] ?? `Job ${job.id}`;
-    const title = output.length === 1 ? fileName(output[0].path) : source;
+  if (order === "title") orderedJobs.sort((left, right) => displayOrder.compare(left.title, right.title));
+  if (order === "progress") orderedJobs.sort((left, right) => (right.progress ?? -1) - (left.progress ?? -1));
+  const jobs = orderedJobs.map(({ job, progress, playlist_position, output, title }) => {
     const extra = job.sources.length > 1 ? ` · +${job.sources.length - 1} sources` : "";
     const destination = job.options.output_dir ? ` · ${compactPath(job.options.output_dir)}` : "";
     const entry = playlist_position ? ` · Item ${playlist_position.item}/${playlist_position.total}` : "";
@@ -210,12 +224,23 @@ function render() {
   });
   rows("#profile-list", profiles, "Save a profile to reuse your download settings.");
 
-  const subscriptions = snapshot.subscriptions.map(subscription => {
+  const orderedSubscriptions = [...snapshot.subscriptions];
+  const subscriptionOrder = $("#subscription-order").value;
+  if (subscriptionOrder === "name" || subscriptionOrder === "source") {
+    orderedSubscriptions.sort((left, right) => displayOrder.compare(left[subscriptionOrder], right[subscriptionOrder]));
+  }
+  if (subscriptionOrder === "interval") orderedSubscriptions.sort((left, right) => left.every_hours - right.every_hours);
+  if (subscriptionOrder === "next") {
+    const nextCheck = subscription => subscription.enabled === false ? Infinity : Math.max(0, subscription.next_due ?? 0);
+    orderedSubscriptions.sort((left, right) => nextCheck(left) - nextCheck(right));
+  }
+  const subscriptions = orderedSubscriptions.map(subscription => {
     const next = subscription.enabled === false ? " · Checks paused" : subscription.next_due > 0
       ? ` · Next check ${new Date(subscription.next_due * 1000).toLocaleString()}` : " · Ready to check";
     const label = `${subscription.source} · Every ${subscription.every_hours}h${next}`;
     const item = row(subscription.name, label);
     item.actions.append(button("Check now", () => run("subscription_run", { name: subscription.name }), { disabled: busy || subscription.enabled === false, key: `check-${subscription.name}` }),
+      button("Reconcile", () => run("subscription_reconcile", { name: subscription.name }), { disabled: busy || subscription.enabled === false, key: `reconcile-${subscription.name}` }),
       button(subscription.enabled === false ? "Enable checks" : "Pause checks", () => command("subscription_active", {
         name: subscription.name, enabled: subscription.enabled === false,
       }), { key: `active-${subscription.name}` }),
@@ -241,21 +266,53 @@ function renderLibrary() {
   const favorites = $("#library-favorites").getAttribute("aria-pressed") === "true";
   const files = [...snapshot.media].reverse().filter(file => (!favorites || file.favorite) &&
     [file.path, file.notes ?? "", ...(file.tags ?? [])].some(value => value.toLocaleLowerCase().includes(query)));
-  const groupByFolder = $("#library-group").value === "folder";
+  const groupBy = $("#library-group").value;
+  if (groupBy === "date") {
+    const key = snapshot.media.map(file => file.id).join(",");
+    if (key && key !== fileDatesKey && key !== pendingFileDatesKey && !$("#library").hidden) void loadFileDates(key);
+    files.sort((left, right) => (fileDates.get(String(right.id)) ?? -Infinity) - (fileDates.get(String(left.id)) ?? -Infinity));
+  }
+  const jobSources = groupBy === "source" ? new Map(snapshot.jobs.map(({ job }) => [job.id, job.sources[0]])) : null;
   const groups = new Map();
   for (const file of files) {
-    const folder = groupByFolder ? file.path.slice(0, Math.max(file.path.lastIndexOf("/"), file.path.lastIndexOf("\\"))) : "";
-    if (!groups.has(folder)) groups.set(folder, []);
-    groups.get(folder).push(file);
+    let label = "";
+    if (groupBy === "folder") label = compactPath(file.path.slice(0, Math.max(file.path.lastIndexOf("/"), file.path.lastIndexOf("\\")))) || "Root folder";
+    if (groupBy === "tag") label = file.tags?.[0] || "Untagged";
+    if (groupBy === "source") label = jobSources.get(file.job_id) || "Imported files";
+    if (groupBy === "date") {
+      const date = fileDates.get(String(file.id));
+      label = date != null ? fileDateFormat.format(date) : pendingFileDatesKey ? "Reading file dates…" : "Unknown date";
+    }
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label).push(file);
   }
   const sizes = files.filter(file => typeof file.bytes === "number");
   const indexedSize = sizes.length ? sizeFormat.format(sizes.reduce((sum, file) => sum + file.bytes, 0) / 1_000_000) + " MB indexed" : "";
   $("#library-summary").textContent = [files.length ? files.length + (files.length === 1 ? " file" : " files") : "", indexedSize].filter(Boolean).join(" · ");
   const items = [...groups.entries()].flatMap(([folder, group]) => {
-    const heading = folder ? [element("h3", "library-group", compactPath(folder))] : [];
+    const heading = folder ? [element("h3", "library-group", folder)] : [];
     return [...heading, ...group.map(renderFile)];
   });
+  playableFiles = [...groups.values()].flat();
+  updatePlayerNavigation();
   rows("#media", items, query ? "No files match this search." : favorites ? "No favorites yet." : "Completed downloads and imported files will appear here.");
+}
+
+async function loadFileDates(key) {
+  pendingFileDatesKey = key;
+  try {
+    const dates = await request("library_dates");
+    if (pendingFileDatesKey !== key) return;
+    fileDates = new Map(dates.map(({ id, modified_at }) => [String(id), new Date(modified_at * 1000).getTime()])
+      .filter(([, date]) => Number.isFinite(date)));
+  } catch (error) {
+    if (pendingFileDatesKey !== key) return;
+    fileDates.clear();
+    if (!$("#library").hidden && $("#library-group").value === "date") notify(error.message ?? String(error), true);
+  }
+  fileDatesKey = key;
+  pendingFileDatesKey = null;
+  renderLibrary();
 }
 
 function renderFile(file) {
@@ -267,7 +324,8 @@ function renderFile(file) {
   favorite.title = file.favorite ? "Remove favorite" : "Add favorite";
   favorite.setAttribute("aria-label", favorite.title);
   favorite.setAttribute("aria-pressed", String(!!file.favorite));
-  item.actions.append(button("Open file", () => command("open", { id: file.id }), { key: `media-${file.id}` }),
+  item.actions.append(button("Play", () => playLibraryFile(file), { key: `play-${file.id}` }),
+    button("Open file", () => command("open", { id: file.id }), { key: `media-${file.id}` }),
     button("Convert file", () => convertFile(file), { disabled: converting, key: `convert-${file.id}` }),
     button(!snapshot.platform || snapshot.platform === "macos" ? "Show in Finder" : "Show in folder", () => command("reveal", { id: file.id }), { key: `reveal-${file.id}` }),
     button("Details", () => editDetails(file), { key: `tags-${file.id}` }), favorite);
@@ -276,6 +334,9 @@ function renderFile(file) {
 
 function editDetails(file) {
   editingFile = file;
+  metadataRequest += 1;
+  $("#library-metadata").replaceChildren();
+  $("#probe-library-file").disabled = false;
   const input = detailsEditor.elements.namedItem("tags");
   $("#library-details-title").textContent = fileName(file.path);
   input.value = (file.tags ?? []).join(", ");
@@ -285,9 +346,66 @@ function editDetails(file) {
 }
 
 function closeDetails() {
+  metadataRequest += 1;
   detailsEditor.hidden = true;
   rowControl($("#media"), `tags-${editingFile?.id}`)?.focus();
   editingFile = null;
+}
+
+async function readLibraryMetadata() {
+  if (!editingFile) return;
+  const current = ++metadataRequest;
+  const control = $("#probe-library-file");
+  const panel = $("#library-metadata");
+  control.disabled = true;
+  panel.textContent = "Reading media metadata…";
+  try {
+    const data = await request("library_metadata", { id: editingFile.id });
+    if (current !== metadataRequest) return;
+    const duration = Number(data.format?.duration);
+    const tracks = (data.streams ?? []).map(track => [
+      track.codec_type, track.codec_name, track.width && track.height ? `${track.width} × ${track.height}` : null,
+      track.channels ? `${track.channels} channels` : null, track.tags?.language,
+    ].filter(Boolean).join(" · ")).filter(Boolean);
+    const tags = Object.entries(data.format?.tags ?? {}).map(([name, value]) => `${name} · ${value}`);
+    const values = [data.format?.format_name, Number.isFinite(duration) ? `${sizeFormat.format(duration)} seconds` : null,
+      data.chapters?.length ? `${data.chapters.length} chapters` : null, ...tracks, ...tags].filter(Boolean);
+    const list = element("ul", "metadata-list");
+    list.append(...values.map(value => element("li", "", value)));
+    panel.replaceChildren(values.length ? list : element("p", "", "No metadata found."));
+  } catch (error) {
+    if (current === metadataRequest) panel.textContent = error.message ?? String(error);
+  } finally {
+    if (current === metadataRequest) control.disabled = false;
+  }
+}
+
+async function scanLibraryUsage() {
+  const current = ++usageRequest;
+  const scan = $("#library-scan");
+  const status = $("#library-metrics-status");
+  const duplicates = $("#library-duplicates");
+  scan.disabled = true;
+  $("#library-metrics").hidden = false;
+  status.textContent = "Scanning library files…";
+  duplicates.replaceChildren();
+  try {
+    const metrics = await request("library_metrics");
+    if (current !== usageRequest) return;
+    status.textContent = [
+      `${metrics.available} available`, `${metrics.missing} missing`, `${metrics.unreadable} unreadable or changed`,
+      `${sizeFormat.format(Number(metrics.bytes) / 1_000_000)} MB indexed`,
+      `${metrics.duplicates.length} duplicate ${metrics.duplicates.length === 1 ? "group" : "groups"}`,
+    ].join(" · ");
+    const paths = new Map(snapshot.media.map(file => [file.id, file.path]));
+    for (const group of metrics.duplicates) {
+      duplicates.append(element("li", "", group.ids.map(id => paths.has(id) ? compactPath(paths.get(id)) : `File ${id}`).join(" · ")));
+    }
+  } catch (error) {
+    if (current === usageRequest) status.textContent = error.message ?? String(error);
+  } finally {
+    scan.disabled = false;
+  }
 }
 
 async function convertFile(file) {
@@ -308,6 +426,263 @@ async function convertFile(file) {
     renderLibrary();
   }
 }
+
+async function searchLibrarySubtitles(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const query = form.elements.namedItem("query").value.trim();
+  if (!query) return;
+  const submit = $("button[type=submit]", form);
+  const status = $("#library-subtitle-status");
+  const results = $("#library-subtitle-results");
+  submit.disabled = true;
+  status.textContent = "Searching subtitle files…";
+  results.replaceChildren();
+  try {
+    const matches = await request("library_search_subtitles", { source: query });
+    const files = new Map(snapshot.media.map(file => [file.id, file]));
+    for (const match of matches) {
+      const file = files.get(match.id);
+      if (!file) continue;
+      const result = element("li", "");
+      const time = sizeFormat.format(match.seconds);
+      result.append(button(`${fileName(file.path)} · ${time}s`, () => playLibraryFile(file, { startAt: match.seconds })),
+        element("span", "item-detail", match.track));
+      results.append(result);
+    }
+    const count = results.childElementCount;
+    status.textContent = count ? `${count} matching ${count === 1 ? "file" : "files"}` : "No matching subtitles.";
+  } catch (error) {
+    status.textContent = error.message ?? String(error);
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+const playerPanel = $("#library-player");
+const mediaPlayer = $("#library-player-media");
+const playerStatus = $("#library-player-status");
+const playerChapters = $("#library-player-chapters");
+const playerTranscript = $("#library-player-transcript");
+let playableFiles = [];
+let playback = null;
+
+function relativeLibraryFile(offset) {
+  const index = playableFiles.findIndex(file => file.id === playback?.file.id);
+  return index >= 0 ? playableFiles[index + offset] : undefined;
+}
+
+function updatePlayerNavigation() {
+  const previous = relativeLibraryFile(-1);
+  const next = relativeLibraryFile(1);
+  $("#previous-library-file").disabled = !previous;
+  $("#next-library-file").disabled = !next;
+  $("#library-player-navigation").hidden = !previous && !next;
+}
+
+function playRelativeFile(offset) {
+  const file = relativeLibraryFile(offset);
+  if (file) playLibraryFile(file);
+}
+
+function stopPreview(endpoint) {
+  if (endpoint) fetch(endpoint + "close", { method: "POST", credentials: "omit", keepalive: true }).catch(() => {});
+}
+
+function releasePreview(session) {
+  session.controller.abort();
+  window.clearTimeout(session.timer);
+  stopPreview(session.endpoint);
+  session.endpoint = "";
+  mediaPlayer.removeAttribute("src");
+  mediaPlayer.replaceChildren();
+  mediaPlayer.load();
+  mediaPlayer.hidden = true;
+  for (const details of [playerChapters, playerTranscript]) {
+    details.hidden = true;
+    details.open = false;
+    $("div", details).replaceChildren();
+  }
+}
+
+function releasePlayback() {
+  if (!playback) return;
+  const session = playback;
+  playback = null;
+  releasePreview(session);
+}
+
+function closePlayer(restoreFocus = false) {
+  const file = playback?.file;
+  releasePlayback();
+  playerPanel.hidden = true;
+  if (restoreFocus && file) $(`[data-control="play-${file.id}"]`)?.focus();
+}
+
+function failPreview(session, message) {
+  if (playback !== session) return;
+  releasePreview(session);
+  playerStatus.textContent = message;
+}
+
+function seekPreview(seconds) {
+  if (Number.isFinite(seconds) && Number.isFinite(mediaPlayer.duration)) {
+    mediaPlayer.currentTime = Math.min(Math.max(0, seconds), mediaPlayer.duration);
+  }
+}
+
+function playerTimestamp(seconds) {
+  const whole = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor(whole / 60) % 60;
+  const secs = String(whole % 60).padStart(2, "0");
+  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${secs}` : `${minutes}:${secs}`;
+}
+
+function showPlayerIndex(panel, entries, empty) {
+  if (entries.length === 0) {
+    panel.replaceChildren(element("p", "", empty));
+    return;
+  }
+  const list = element("ol");
+  for (const { seconds, label } of entries) {
+    const row = element("li");
+    const control = button("", () => seekPreview(seconds));
+    const time = element("time", "", playerTimestamp(seconds));
+    time.dateTime = `PT${Math.max(0, seconds)}S`;
+    control.append(time, element("span", "", label));
+    row.append(control);
+    list.append(row);
+  }
+  panel.replaceChildren(list);
+}
+
+playerChapters.addEventListener("toggle", async () => {
+  const session = playback;
+  if (!playerChapters.open || !session?.ready || session.chaptersRequested) return;
+  const list = $("#library-player-chapter-list");
+  session.chaptersRequested = true;
+  list.replaceChildren(element("p", "", "Reading chapters…"));
+  try {
+    const metadata = await request("library_metadata", { id: session.file.id });
+    if (playback !== session || session.controller.signal.aborted) return;
+    const entries = (metadata.chapters ?? []).map((chapter, index) => ({
+      label: chapter.tags?.title || chapter.tags?.TITLE || `Chapter ${index + 1}`,
+      seconds: chapter.start_time == null ? NaN : Number(chapter.start_time),
+    })).filter(({ seconds }) => Number.isFinite(seconds));
+    showPlayerIndex(list, entries, "No chapters found.");
+  } catch (error) {
+    if (playback === session && !session.controller.signal.aborted) list.replaceChildren(element("p", "", error.message));
+  }
+});
+
+playerTranscript.addEventListener("toggle", () => {
+  const session = playback;
+  const track = $("track", mediaPlayer);
+  if (!playerTranscript.open || !track || !session || session.transcriptRequested) return;
+  const list = $("#library-player-transcript-list");
+  session.transcriptRequested = true;
+  const render = () => {
+    const cues = Array.from(track.track.cues ?? []).map(cue => ({
+      label: cue.getCueAsHTML().textContent,
+      seconds: cue.startTime,
+    })).filter(({ label, seconds }) => label.trim() && Number.isFinite(seconds));
+    showPlayerIndex(list, cues, "No subtitle text found.");
+  };
+  const fail = () => list.replaceChildren(element("p", "", "The subtitle transcript could not be read."));
+  if (track.readyState === HTMLTrackElement.LOADED) render();
+  else if (track.readyState === HTMLTrackElement.ERROR) fail();
+  else {
+    list.replaceChildren(element("p", "", "Reading subtitles…"));
+    const options = { once: true, signal: session.controller.signal };
+    track.addEventListener("load", render, options);
+    track.addEventListener("error", fail, options);
+    if (track.track.mode === "disabled") track.track.mode = "hidden";
+  }
+});
+
+async function checkPreview(session) {
+  try {
+    const response = await fetch(session.endpoint + "status", { credentials: "omit", cache: "no-store", signal: session.controller.signal });
+    if (!response.ok) throw new Error("The player stopped. Select Play to try again.");
+    const state = await response.json();
+    if (playback !== session) return;
+    if (state.state === "missing_tool") {
+      failPreview(session, "Install FFmpeg to play this file in Allonsy.");
+      return;
+    }
+    if (state.state === "failed") {
+      failPreview(session, "This file could not be prepared for playback. Open it in your system player.");
+      return;
+    }
+    if (state.state === "ready" && !session.ready) {
+      session.ready = true;
+      if (state.subtitle) {
+        const track = element("track");
+        track.kind = "subtitles";
+        track.srclang = "und";
+        track.label = "Subtitles";
+        track.src = session.endpoint + "captions.vtt";
+        mediaPlayer.append(track);
+      }
+      mediaPlayer.addEventListener("loadedmetadata", () => {
+        playerChapters.hidden = false;
+        playerTranscript.hidden = !state.subtitle;
+        if (session.startAt) seekPreview(session.startAt);
+      }, { once: true, signal: session.controller.signal });
+      mediaPlayer.hidden = false;
+      mediaPlayer.src = session.endpoint + "media";
+      playerStatus.textContent = "";
+      mediaPlayer.play().catch(() => {});
+    }
+    session.timer = window.setTimeout(() => checkPreview(session), session.ready ? 15_000 : 500);
+  } catch (error) {
+    if (!session.controller.signal.aborted) failPreview(session, error.message);
+  }
+}
+
+async function playLibraryFile(file, { transcode = false, startAt = 0 } = {}) {
+  releasePlayback();
+  const session = { file, transcode, startAt, controller: new AbortController() };
+  playback = session;
+  playerPanel.hidden = false;
+  const title = $("#library-player-title");
+  title.textContent = fileName(file.path);
+  title.focus();
+  playerPanel.scrollIntoView({ block: "nearest" });
+  playerStatus.textContent = transcode ? "Preparing a compatible preview…" : "Preparing playback…";
+  mediaPlayer.toggleAttribute("data-audio", /\.(?:aac|flac|m4a|mp3|oga|ogg|opus|wav)$/i.test(file.path));
+  updatePlayerNavigation();
+  try {
+    const target = mediaPlayer.canPlayType('video/mp4; codecs="avc1.4d401e, mp4a.40.2"') ? "mp4" : "webm";
+    const { endpoint } = await request("player_open", { id: file.id, player_target: target, transcode });
+    if (typeof endpoint !== "string" || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/[a-f0-9]{32}\/$/.test(endpoint)) {
+      throw new Error("The local player could not start.");
+    }
+    if (playback !== session) {
+      stopPreview(endpoint);
+      return;
+    }
+    session.endpoint = endpoint;
+    await checkPreview(session);
+  } catch (error) {
+    failPreview(session, error.message);
+  }
+}
+
+mediaPlayer.addEventListener("error", () => {
+  const session = playback;
+  if (!session?.endpoint || !mediaPlayer.error) return;
+  if (session.transcode) failPreview(session, "This file could not be played in Allonsy. Open it in your system player.");
+  else playLibraryFile(session.file, { transcode: true, startAt: mediaPlayer.currentTime || session.startAt });
+});
+mediaPlayer.addEventListener("ended", () => {
+  if ($("#autoplay-library-files").checked) playRelativeFile(1);
+});
+$("#close-library-player").addEventListener("click", () => closePlayer(true));
+$("#previous-library-file").addEventListener("click", () => playRelativeFile(-1));
+$("#next-library-file").addEventListener("click", () => playRelativeFile(1));
+window.addEventListener("pagehide", () => closePlayer());
 
 function showDestination(form, value = "") {
   form.dataset.destination = value;
@@ -398,12 +773,18 @@ async function showLog(id, { opening = false } = {}) {
 }
 
 function goTo(page) {
+  if (page !== "library") closePlayer();
+  const openingLibrary = page === "library" && $("#library").hidden;
   for (const view of $$(".page")) view.hidden = view.id !== page;
   for (const control of $$("[data-page]")) {
     const active = control.dataset.page === page;
     control.classList.toggle("active", active);
     if (active) control.setAttribute("aria-current", "page");
     else control.removeAttribute("aria-current");
+  }
+  if (openingLibrary && $("#library-group").value === "date") {
+    fileDatesKey = null;
+    renderLibrary();
   }
   window.scrollTo(0, 0);
 }
@@ -632,7 +1013,11 @@ updateClipboardHint();
 
 for (const control of $$("[data-page]")) control.addEventListener("click", () => goTo(control.dataset.page));
 $("#search").addEventListener("input", renderLibrary);
-$("#library-group").addEventListener("change", renderLibrary);
+$("#library-subtitle-search").addEventListener("submit", searchLibrarySubtitles);
+$("#library-group").addEventListener("change", () => {
+  fileDatesKey = null;
+  renderLibrary();
+});
 $("#library-favorites").addEventListener("click", event => {
   const pressed = event.currentTarget.getAttribute("aria-pressed") === "true";
   event.currentTarget.setAttribute("aria-pressed", String(!pressed));
@@ -655,6 +1040,13 @@ $("#library-export").addEventListener("click", async () => {
   }
 });
 $("#cancel-library-details").addEventListener("click", closeDetails);
+$("#probe-library-file").addEventListener("click", readLibraryMetadata);
+$("#library-scan").addEventListener("click", scanLibraryUsage);
+$("#close-library-metrics").addEventListener("click", () => {
+  usageRequest += 1;
+  $("#library-metrics").hidden = true;
+  if (!$("#library-scan").disabled) $("#library-scan").focus();
+});
 detailsEditor.addEventListener("submit", async event => {
   event.preventDefault();
   if (!editingFile) return;
@@ -885,6 +1277,7 @@ subscriptionForm.addEventListener("submit", async event => {
   submit.disabled = false;
 });
 $("#run-due").addEventListener("click", () => run("subscription_run", {}));
+$("#subscription-order").addEventListener("change", render);
 $("#automatic-checks").addEventListener("change", async event => {
   const setting = event.currentTarget;
   setting.disabled = true;
@@ -904,6 +1297,80 @@ async function checkForUpdates() {
   }
 }
 
+function trayJobs() {
+  return {
+    active: snapshot.worker_active ? snapshot.jobs.find(({ job }) => job.status === "running") : null,
+    paused: snapshot.jobs.find(({ job }) => job.status === "paused"),
+  };
+}
+
+function updateTrayStatus(queued, busy) {
+  if (!window.allonsyHasTray) return;
+  const { active, paused } = trayJobs();
+  let activity = "Idle";
+  if (active?.job.interruption) activity = active.job.interruption === "pause" ? "Pausing…" : "Cancelling…";
+  else if (active?.progress != null) activity = `Downloading · ${Math.round(active.progress)}%`;
+  else if (busy) activity = "Working…";
+  else if (paused) activity = "Download paused";
+  const status = {
+    summary: `${activity} · ${queued} queued`,
+    run: queued > 0 && !busy,
+    pause: !!active && !active.job.interruption,
+    resume: !!paused && !busy,
+  };
+  const signature = JSON.stringify(status);
+  if (signature === lastTrayStatus) return;
+  lastTrayStatus = signature;
+  request("tray_status", status).catch(() => { lastTrayStatus = ""; });
+}
+
+function showTraySetting({ available, enabled }) {
+  trayEnabled = enabled;
+  $("#tray-enabled").checked = enabled;
+  $("#tray-option").hidden = !available;
+}
+
+window.allonsyTrayAvailability = (available, enabled) => showTraySetting({ available, enabled });
+window.allonsyTrayRefresh = refresh;
+window.allonsyTrayAction = async action => {
+  if (action === "paste") {
+    goTo("downloads");
+    $("#paste-links").click();
+    return;
+  }
+  await refresh();
+  if (action === "run") {
+    $("#run-queue").click();
+  } else if (action === "pause" || action === "resume") {
+    const jobs = trayJobs();
+    const match = action === "pause" ? jobs.active : jobs.paused;
+    if (match) rowControl($("#jobs"), `${action}-${match.job.id}`)?.click();
+  }
+};
+
+async function initializeTray() {
+  if (!window.allonsyHasTray) return;
+  try {
+    showTraySetting(await request("tray_get"));
+  } catch {
+    $("#tray-option").hidden = true;
+  }
+}
+
+$("#tray-enabled").addEventListener("change", async event => {
+  const input = event.currentTarget;
+  input.disabled = true;
+  try {
+    showTraySetting(await request("tray_set", { enabled: input.checked }));
+  } catch (error) {
+    input.checked = trayEnabled;
+    notify(error.message ?? String(error), true);
+  } finally {
+    input.disabled = false;
+  }
+});
+
 render();
+initializeTray();
 checkForUpdates();
 window.setInterval(checkForUpdates, 1500);

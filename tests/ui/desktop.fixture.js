@@ -1,7 +1,6 @@
 import { test as base, expect } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 
-const appOrigin = "https://allonsy.test";
 const resources = new Map([
   ["/index.html", "index.html"],
   ["/app.js", "app.js"],
@@ -18,7 +17,8 @@ export function jobView(id, source, options = {}) {
 }
 
 export const test = base.extend({
-  desktop: async ({ context, page }, use) => {
+  desktopOrigin: ["https://allonsy.test", { option: true }],
+  desktop: async ({ context, page, desktopOrigin }, use) => {
     const state = {
       jobs: [], media: [], profiles: [], subscriptions: [], worker_active: false,
       home: "/fixture", destination: "/fixture/Movies",
@@ -30,8 +30,9 @@ export const test = base.extend({
     page.on("pageerror", error => errors.push(error.message));
     // Supply the bundled resources at their in-app paths without a server or network requests.
     await context.route("**/*", async route => {
-      const { origin, pathname } = new URL(route.request().url());
-      const resource = origin === appOrigin && resources.get(pathname);
+      const { origin, pathname, protocol } = new URL(route.request().url());
+      if (origin === desktopOrigin && protocol === "blob:") return route.continue();
+      const resource = origin === desktopOrigin && resources.get(pathname);
       if (resource) {
         await route.fulfill({ path: fileURLToPath(new URL(`../../desktop/${resource}`, import.meta.url)) });
       } else {
@@ -61,7 +62,7 @@ export const test = base.extend({
     await page.addInitScript(() => {
       window.webkit = { messageHandlers: { allonsy: { postMessage: window.allonsyTestRequest } } };
     });
-    await page.goto(`${appOrigin}/index.html`);
+    await page.goto(`${desktopOrigin}/index.html`);
     await expect(page.getByText("~/Movies", { exact: true })).toHaveAttribute("title", state.destination);
 
     await use({ state, handlers, calls });

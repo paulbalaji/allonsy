@@ -16,8 +16,8 @@ if [[ $(uname -s) == Linux ]]; then
   zig build-exe src/desktop.zig -lc -O ReleaseSafe -femit-bin="$bundle/allonsy-engine"
   # pkg-config emits individual compiler and linker arguments.
   # shellcheck disable=SC2046
-  cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags webkit2gtk-4.1) \
-    desktop/host-linux.c -o "$bundle/Allonsy" $(pkg-config --libs webkit2gtk-4.1)
+  cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags webkit2gtk-4.1 gmodule-2.0) \
+    desktop/host-linux.c -o "$bundle/Allonsy" $(pkg-config --libs webkit2gtk-4.1 gmodule-2.0)
   install -m 644 desktop/index.html desktop/app.css desktop/app.js desktop/assets/* "$bundle/resources"
   if [[ -e zig-out/Allonsy ]]; then mv zig-out/Allonsy "$stage/previous"; fi
   if ! mv "$bundle" zig-out/Allonsy; then

@@ -19,7 +19,7 @@ expect_status() {
 }
 
 bash -n install.sh
-[[ $("$allonsy" --version) == 'Allonsy 3.1.0' ]]
+[[ $("$allonsy" --version) == 'Allonsy 3.2.0' ]]
 "$allonsy" --help >"$fixture/help"
 grep -Fq ' > >      ###' "$fixture/help"
 grep -Fq 'subscription' "$fixture/help"
@@ -55,6 +55,9 @@ grep -Fq 'Missing required program: yt-dlp' "$fixture/stderr"
 expect_status 1 env PATH="$fixture/no-tools" "$allonsy" subscription run
 [[ $("$allonsy" queue list | wc -l | tr -d ' ') == 1 ]]
 "$allonsy" queue remove 2
+expect_status 1 env PATH="$fixture/no-tools" "$allonsy" subscription reconcile Channel
+grep -Fq 'Missing required program: yt-dlp' "$fixture/stderr"
+[[ -z $("$allonsy" queue list) ]]
 
 "$allonsy" subscription remove Channel
 "$allonsy" profile remove Music
@@ -91,5 +94,26 @@ EOF
   "$allonsy" library forget 2
   [[ -f "$HOME/Movies/Example video.mkv" ]]
   [[ -z $("$allonsy" library list) ]]
+
+  # Reconcile an exact saved name, retaining its profile and original archive
+  # while allowing yt-dlp to check entries already recorded there.
+  cat >"$HOME/.local/bin/yt-dlp" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" >"$HOME/reconcile-args"
+EOF
+  "$allonsy" profile set Reconcile --audio opus >/dev/null
+  "$allonsy" subscription add ' Feed ' https://example.com/feed --profile Reconcile >/dev/null
+  "$allonsy" subscription add Feed https://example.com/other >/dev/null
+  archive_name=$(python3 -c 'import hashlib; print("archive-" + hashlib.sha256(b" Feed \0https://example.com/feed").hexdigest() + ".txt")')
+  archive="$XDG_STATE_HOME/allonsy/$archive_name"
+  printf 'youtube archived-id\n' >"$archive"
+  PATH="$HOME/.local/bin:$PATH" "$allonsy" subscription reconcile ' Feed '
+  grep -Fxq -- '--no-overwrites' "$HOME/reconcile-args"
+  grep -Fxq -- '--no-post-overwrites' "$HOME/reconcile-args"
+  grep -Fxq -- '--yes-playlist' "$HOME/reconcile-args"
+  grep -Fxq 'opus' "$HOME/reconcile-args"
+  grep -Fxq 'https://example.com/feed' "$HOME/reconcile-args"
+  if grep -Fxq -- '--download-archive' "$HOME/reconcile-args"; then exit 1; fi
+  [[ $(cat "$archive") == 'youtube archived-id' ]]
 fi
 echo 'CLI smoke tests passed'
