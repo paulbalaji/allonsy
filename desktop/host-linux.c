@@ -450,6 +450,7 @@ static gboolean received_message(WebKitUserContentManager *manager, JSCValue *va
 static void request_asset(WebKitURISchemeRequest *request, gpointer context) {
     static const struct { const char *path; const char *type; } assets[] = {
         { "/index.html", "text/html" }, { "/app.js", "application/javascript" },
+        { "/qrcodegen-v1.8.0-es6.js", "application/javascript" }, { "/transfer.js", "application/javascript" },
         { "/app.css", "text/css" }, { "/brand.css", "text/css" },
         { "/allonsy-mark.png", "image/png" }, { "/navigation-icons.png", "image/png" },
         { "/space-mono-regular.woff2", "font/woff2" }, { "/doto-allonsy.woff2", "font/woff2" },

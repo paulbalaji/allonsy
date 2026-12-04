@@ -19,7 +19,8 @@ expect_status() {
 }
 
 bash -n install.sh
-[[ $("$allonsy" --version) == 'Allonsy 3.3.0' ]]
+version=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",$/\1/p' build.zig.zon)
+[[ -n $version && $("$allonsy" --version) == "Allonsy $version" ]]
 "$allonsy" --help >"$fixture/help"
 grep -Fq ' > >      ###' "$fixture/help"
 grep -Fq 'subscription' "$fixture/help"

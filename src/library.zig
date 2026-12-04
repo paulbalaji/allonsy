@@ -1,4 +1,5 @@
 const std = @import("std");
+const caption_cache = @import("caption_cache.zig");
 const download = @import("download.zig");
 const paths = @import("paths.zig");
 const state = @import("state.zig");
@@ -91,22 +92,16 @@ pub fn searchEmbedded(
     allocator: Allocator,
     env: *const std.process.EnvMap,
     diagnostics: *std.Io.Writer,
+    store: state.Store,
     items: []const state.Media,
     sidecars: []SubtitleHit,
     query: []const u8,
     language: []const u8,
 ) !SubtitleSearch {
     if (sidecars.len == items.len) return .{ .hits = sidecars, .complete = true };
-    const ffmpeg = try download.findFfmpeg(allocator, env, diagnostics);
-    _ = try download.findFfprobe(allocator, env, diagnostics);
-    const Track = struct {
-        index: ?u32 = null,
-        codec_type: []const u8 = "",
-        codec_name: []const u8 = "",
-        tags: struct { language: ?[]const u8 = null, LANGUAGE: ?[]const u8 = null } = .{},
-    };
-    const Probe = struct { streams: []const Track = &.{} };
-    const text_codecs = [_][]const u8{ "subrip", "ass", "ssa", "webvtt", "text", "mov_text", "ttml", "microdvd", "subviewer", "eia_608" };
+    const cache = caption_cache.Cache.open(store) catch null;
+    defer if (cache) |value| value.close();
+    var ffmpeg: ?[]const u8 = null;
     const phrase = std.mem.trim(u8, query, " \t\r\n");
     var hits: std.ArrayList(SubtitleHit) = .empty;
     try hits.appendSlice(allocator, sidecars);
@@ -121,16 +116,16 @@ pub fn searchEmbedded(
         const item = items[index_in_library];
         if (seen.contains(item.id) or !std.fs.path.isAbsolute(item.path)) continue;
         if (scan.read() >= time_limit) break;
-        const file = paths.openRegularFile(item.path) catch continue;
-        file.close();
+        const observed = ObservedFile{ .item = item, .stat = mediaStat(item.path) catch continue };
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        var discarded: std.Io.Writer.Discarding = .init(&.{});
         const probe_time = @min(time_limit -| scan.read(), download.media_probe_timeout);
         if (probe_time == 0) break;
-        const metadata = download.probeMedia(scratch, env, &discarded.writer, item.path, probe_time) catch continue;
-        const parsed = std.json.parseFromSliceLeaky(Probe, scratch, metadata, .{ .ignore_unknown_fields = true }) catch continue;
+        const parsed = probeSubtitleTracks(scratch, env, diagnostics, cache, observed, probe_time) catch |err| switch (err) {
+            error.MissingProgram => return err,
+            else => continue,
+        };
         for (parsed.streams) |track| {
             const index = track.index orelse continue;
             const tag = track.tags.language orelse track.tags.LANGUAGE orelse "und";
@@ -142,8 +137,12 @@ pub fn searchEmbedded(
             defer track_arena.deinit();
             const extract_time = @min(time_limit -| scan.read(), download.media_probe_timeout);
             if (extract_time == 0) break :scan_files;
-            const caption = download.extractSubtitle(track_arena.allocator(), env, ffmpeg, item.path, index, extract_time) catch continue;
+            const caption = embeddedCaption(track_arena.allocator(), allocator, env, diagnostics, &ffmpeg, cache, observed, index, extract_time) catch |err| switch (err) {
+                error.MissingProgram => return err,
+                else => continue,
+            };
             const seconds = findCaption(caption, phrase) orelse continue;
+            if (!observed.isCurrent()) continue :scan_files;
             try hits.append(allocator, .{
                 .id = item.id,
                 .track = try std.fmt.allocPrint(allocator, "Embedded · {s}", .{tag}),
@@ -158,6 +157,61 @@ pub fn searchEmbedded(
         }
     }.lessThan);
     return .{ .hits = try hits.toOwnedSlice(allocator), .complete = scan.read() < time_limit };
+}
+
+const Track = struct {
+    index: ?u32 = null,
+    codec_type: []const u8 = "",
+    codec_name: []const u8 = "",
+    tags: struct { language: ?[]const u8 = null, LANGUAGE: ?[]const u8 = null } = .{},
+};
+const Probe = struct { streams: []const Track = &.{} };
+const text_codecs = [_][]const u8{ "subrip", "ass", "ssa", "webvtt", "text", "mov_text", "ttml", "microdvd", "subviewer", "eia_608" };
+
+fn probeSubtitleTracks(
+    allocator: Allocator,
+    env: *const std.process.EnvMap,
+    diagnostics: *std.Io.Writer,
+    cache: ?caption_cache.Cache,
+    observed: ObservedFile,
+    timeout: u64,
+) !Probe {
+    const cache_key = try caption_cache.key(observed.item.path, observed.stat, null);
+    if (cache) |value| {
+        if (value.get(allocator, cache_key, 2 * 1024 * 1024)) |metadata| {
+            if (std.json.parseFromSliceLeaky(Probe, allocator, metadata, .{ .ignore_unknown_fields = true })) |parsed| {
+                return parsed;
+            } else |_| {}
+        }
+    }
+    const metadata = try download.probeMedia(allocator, env, diagnostics, observed.item.path, timeout);
+    const parsed = try std.json.parseFromSliceLeaky(Probe, allocator, metadata, .{ .ignore_unknown_fields = true });
+    if (!observed.isCurrent()) return error.FileChanged;
+    if (cache) |value| value.put(allocator, cache_key, metadata) catch {};
+    return parsed;
+}
+
+fn embeddedCaption(
+    scratch: Allocator,
+    allocator: Allocator,
+    env: *const std.process.EnvMap,
+    diagnostics: *std.Io.Writer,
+    ffmpeg: *?[]const u8,
+    cache: ?caption_cache.Cache,
+    observed: ObservedFile,
+    stream: u32,
+    timeout: u64,
+) ![]const u8 {
+    const cache_key = try caption_cache.key(observed.item.path, observed.stat, stream);
+    if (cache) |value| {
+        if (value.get(scratch, cache_key, 4 * 1024 * 1024)) |captions| return captions;
+    }
+    const executable = ffmpeg.* orelse try download.findFfmpeg(allocator, env, diagnostics);
+    ffmpeg.* = executable;
+    const captions = try download.extractSubtitle(scratch, env, executable, observed.item.path, stream, timeout);
+    if (!observed.isCurrent()) return error.FileChanged;
+    if (cache) |value| value.put(scratch, cache_key, captions) catch {};
+    return captions;
 }
 
 pub fn subtitleLanguageStem(stem: []const u8) ?[]const u8 {
@@ -222,6 +276,10 @@ const ObservedFile = struct {
             stat.size == self.stat.size and stat.mtime == self.stat.mtime and stat.ctime == self.stat.ctime;
     }
 
+    fn isCurrent(self: ObservedFile) bool {
+        return self.stable(mediaStat(self.item.path) catch return false);
+    }
+
     fn digest(self: ObservedFile) ![32]u8 {
         const file = try paths.openRegularFile(self.item.path);
         defer file.close();
@@ -241,6 +299,12 @@ const ObservedFile = struct {
         return result;
     }
 };
+
+fn mediaStat(path: []const u8) !Stat {
+    const file = try paths.openRegularFile(path);
+    defer file.close();
+    return file.stat();
+}
 
 /// The caller owns the allocation arena. Scan the catalog as it existed when
 /// the request started without holding the shared state lock during file I/O.

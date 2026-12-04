@@ -25,6 +25,7 @@
         <span>ALLONSY</span>
       </a>
       <nav aria-label="Main navigation">
+        <a href="#install">Download</a>
         <a href="#desktop">Desktop</a>
         <a href="#terminal">CLI</a>
         <a href="https://github.com/paulbalaji/allonsy">GitHub</a>
@@ -36,14 +37,57 @@
     <section class="hero wrap" aria-labelledby="intro-title">
       <div class="hero-intro">
         <h1 id="intro-title">Video you<br> can <em>keep.</em></h1>
-        <p>Download video and audio to your own folders. Choose formats, run a queue, and find the finished files from the desktop app or the terminal.</p>
-        <a class="primary-link" href="#install">Get started</a>
-        <p class="platforms">Desktop and CLI<br>macOS, Linux, and Windows</p>
+        <p>Download video and audio to your own folders. Paste a link, choose a format, and let Allonsy run the queue.</p>
+        <h2 id="download-title" class="download-title">Download Allonsy</h2>
+        <div class="download-platforms" role="group" aria-labelledby="download-title">
+          <div class="download-platform" data-platform="macos">
+            <span>macOS</span>
+            <a class="download-link" href="https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-macos-arm64.dmg" aria-label="Download for macOS Apple Silicon">Apple Silicon</a>
+            <a class="download-link" href="https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-macos-x86_64.dmg" aria-label="Download for macOS Intel">Intel</a>
+          </div>
+          <div class="download-platform" data-platform="windows">
+            <span>Windows</span>
+            <a class="download-link" href="https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-windows-x86_64-setup.exe" aria-label="Download for Windows x64">x64 installer</a>
+          </div>
+          <div class="download-platform" data-platform="linux">
+            <span>Linux</span>
+            <a class="download-link" href="https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-linux-x86_64.tar.gz" aria-label="Download for Linux x86-64">x86-64 archive</a>
+          </div>
+        </div>
+        <div class="download-meta">
+          <a href="#install">Setup guide</a>
+          <a href="https://github.com/paulbalaji/allonsy/releases/latest">Archives &amp; checksums</a>
+        </div>
       </div>
       <figure class="hero-shot screenshot">
         <img src="assets/downloads.png" width="2180" height="1650" alt="Allonsy Downloads with a running job, row-wide progress, and Pause and Cancel controls.">
         <figcaption><span>Downloads · Sample jobs</span><a href="assets/downloads.png" aria-label="Full-size Downloads screenshot">Full size</a></figcaption>
       </figure>
+    </section>
+
+    <section id="install" class="install" aria-labelledby="install-title">
+      <div class="install-inner chapter wrap">
+        <div class="chapter-head">
+          <h2 id="install-title">Open and set up.</h2>
+          <p>On first launch, Allonsy checks for the tools it needs to download and convert media.</p>
+        </div>
+        <div class="install-options">
+          <div class="install-option">
+            <h3>macOS</h3>
+            <p>Open the disk image, drag Allonsy into Applications, then open Allonsy. If tools are missing, select <strong>Install download tools</strong>. Allonsy uses <a href="https://docs.brew.sh/Installation">Homebrew</a>, which offers a graphical installer for Apple Silicon.</p>
+            <p>To choose a download, open <strong>About This Mac</strong>. A Chip named Apple M1 or later uses Apple Silicon. A Processor named Intel uses Intel.</p>
+          </div>
+          <div class="install-option">
+            <h3>Windows</h3>
+            <p>Run the installer and open Allonsy from the Start menu. Setup installs WebView2 if needed. If download tools are missing, select <strong>Install download tools</strong> to use <a href="https://learn.microsoft.com/windows/package-manager/winget/">WinGet</a>.</p>
+          </div>
+          <div class="install-option">
+            <h3>Linux</h3>
+            <p>Extract the archive and open <strong>Allonsy</strong> inside the extracted folder. Install WebKitGTK 4.1, yt-dlp, FFmpeg, ffprobe, and Deno with your package manager or from their publishers.</p>
+          </div>
+          <p class="install-note">The macOS and Windows downloads in this release are unsigned. See the <a href="https://github.com/paulbalaji/allonsy/blob/main/README.md#open-the-desktop-app">desktop setup guide</a> for system requirements and alternatives.</p>
+        </div>
+      </div>
     </section>
 
     <section id="desktop" class="workflow chapter wrap" aria-labelledby="desktop-title">
@@ -62,7 +106,7 @@
         </div>
         <div>
           <dt>Find</dt>
-          <dd>Find files by name or tag, save favorites, and convert media from the library. Check saved channels and playlists for new media.</dd>
+          <dd>Search files, bookmarks, and subtitle text. Pick up where you left off or send a file to a phone on the same network with a QR code.</dd>
         </div>
       </dl>
     </section>
@@ -81,48 +125,11 @@
         <a class="text-link" href="https://github.com/paulbalaji/allonsy/blob/main/README.md#cli-examples">See CLI examples</a>
       </div>
       <figure class="library-shot screenshot">
-        <img src="assets/library.png" width="2180" height="1500" loading="lazy" alt="The searchable Allonsy Library with file tags, favorites, and conversion controls.">
+        <img src="assets/library.png" width="2180" height="1500" loading="lazy" alt="The Allonsy Library with subtitle and bookmark search, favorite files, and Send to phone controls.">
         <figcaption><span>Sample files in Library</span><a href="assets/library.png" aria-label="Full-size Library screenshot">Full size</a></figcaption>
       </figure>
     </section>
 
-    <section id="install" class="install" aria-labelledby="install-title">
-      <div class="install-inner chapter wrap">
-        <div class="chapter-head">
-          <h2 id="install-title">Get started.</h2>
-          <p>Choose an archive for your platform. Each includes the desktop app and the Zig CLI.</p>
-          <a class="text-link" href="https://github.com/paulbalaji/allonsy/releases/latest">Latest release</a>
-        </div>
-        <div class="install-options">
-          <div class="install-option">
-            <h3>macOS CLI</h3>
-            <p>Install <a href="https://brew.sh/">Homebrew</a>, then run the installer. Open a fresh terminal to use <code>allonsy</code>.</p>
-            <div class="terminal">
-              <div class="terminal-bar"><span>Install CLI</span><button type="button" data-copy="mac-commands" hidden>Copy commands</button></div>
-              <pre tabindex="0" aria-label="macOS CLI install commands"><code id="mac-commands">git clone https://github.com/paulbalaji/allonsy.git
-cd allonsy
-./install.sh</code></pre>
-            </div>
-          </div>
-          <div class="install-option">
-            <h3>macOS desktop</h3>
-            <p>After running the installer, put Zig 0.15.2 on your <code>PATH</code> and install the Xcode Command Line Tools. Run from the checkout.</p>
-            <div class="terminal">
-              <div class="terminal-bar"><span>Build and open</span><button type="button" data-copy="desktop-commands" hidden>Copy commands</button></div>
-              <pre tabindex="0" aria-label="macOS desktop build commands"><code id="desktop-commands">bash desktop/build.sh
-open zig-out/Allonsy.app</code></pre>
-            </div>
-            <a class="text-link" href="https://github.com/paulbalaji/allonsy/blob/main/README.md#open-the-desktop-app">Desktop prerequisites</a>
-          </div>
-          <div class="install-option">
-            <h3>Linux and Windows</h3>
-            <p>Use the Linux x86-64 archive with WebKitGTK or the Windows x64 archive with WebView2. Install yt-dlp, FFmpeg, ffprobe, and Deno on your <code>PATH</code>.</p>
-            <a class="text-link" href="https://github.com/paulbalaji/allonsy/blob/main/README.md#open-the-desktop-app">Desktop requirements</a>
-          </div>
-        </div>
-        <p id="copy-status" class="visually-hidden" role="status"></p>
-      </div>
-    </section>
   </main>
 
   <footer class="footer">

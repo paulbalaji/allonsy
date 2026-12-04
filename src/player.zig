@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const desktop_worker = @import("desktop_worker.zig");
 const download = @import("download.zig");
+const local_http = @import("local_http.zig");
 const library = @import("library.zig");
 const paths = @import("paths.zig");
 const App = @import("workflow.zig").App;
@@ -15,38 +17,15 @@ const max_clients = 8;
 /// The host's request process can exit after it receives the player's endpoint.
 /// The player exits independently on close, loss of the browser heartbeat, or error.
 pub fn open(app: App, id: u64, target: Target, transcode: bool, output: *std.Io.Writer) !void {
-    const executable = try std.fs.selfExePathAlloc(app.allocator);
-    defer app.allocator.free(executable);
-    var process = std.process.Child.init(&.{ executable, "--player-worker" }, app.allocator);
-    process.stdin_behavior = .Pipe;
-    process.stdout_behavior = .Pipe;
-    process.stderr_behavior = .Ignore;
-    if (builtin.os.tag == .windows) {
-        // The detached player has its own pipes. Keeping the host's inherited
-        // pipes open would keep the one-shot response from reaching EOF.
-        try @import("windows.zig").isolateStandardPipes();
-        process.create_no_window = true;
-    }
-    try process.spawn();
-    errdefer _ = process.kill() catch {};
-    try process.waitForSpawn();
-
-    var input = process.stdin.?.writerStreaming(&.{});
-    try std.json.Stringify.value(.{ .op = "player_open", .id = id, .player_target = @tagName(target), .transcode = transcode }, .{}, &input.interface);
-    process.stdin.?.close();
-    process.stdin = null;
-
-    var buffer: [1024]u8 = undefined;
-    var response = process.stdout.?.readerStreaming(&buffer);
-    const receipt = try response.interface.takeDelimiterExclusive('\n');
-    if (receipt.len == 0) return error.PlayerUnavailable;
-    try output.writeAll(receipt);
-    process.stdout.?.close();
-    process.stdout = null;
-    if (builtin.os.tag == .windows) {
-        std.os.windows.CloseHandle(process.thread_handle);
-        std.os.windows.CloseHandle(process.id);
-    }
+    desktop_worker.open(app.allocator, "--player-worker", .{
+        .op = "player_open",
+        .id = id,
+        .player_target = @tagName(target),
+        .transcode = transcode,
+    }, output) catch |err| switch (err) {
+        error.NoWorkerReceipt => return error.PlayerUnavailable,
+        else => return err,
+    };
 }
 
 const MediaType = struct {
@@ -134,10 +113,13 @@ const Session = struct {
         const filename = if (target == .mp4) "preview.mp4" else "preview.webm";
         const preview_path = try std.fs.path.join(arena, &.{ full_dir, filename });
         const common: []const []const u8 = &.{
-            ffmpeg,       "-hide_banner",         "-loglevel",           "error",     "-nostdin",      "-y",
-            "-max_alloc", "134217728",            "-protocol_whitelist", "file,pipe", "-threads",      "2",
-            "-f",         self.media_type.format, "-i",                  self.path,   "-map",          "0:V:0?",
-            "-map",       "0:a:0?",               "-map_metadata",       "-1",        "-map_chapters", "-1",
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-max_alloc", "134217728",
+        };
+        const input: []const []const u8 = &.{
+            "-protocol_whitelist", "file,pipe",            "-threads",      "2",
+            "-f",                  self.media_type.format, "-i",            self.path,
+            "-map",                "0:V:0?",               "-map",          "0:a:0?",
+            "-map_metadata",       "-1",                   "-map_chapters", "-1",
         };
         const mp4_flags: []const []const u8 = &.{ "-movflags", "+faststart" };
         const format_flags = if (target == .mp4) mp4_flags else &.{};
@@ -145,7 +127,7 @@ const Session = struct {
         // MKV files containing supported codecs are inexpensive to remux.
         // The UI can request a browser-compatible encode if its decoder rejects the result.
         if (!self.transcode) {
-            const args = try std.mem.concat(arena, []const u8, &.{ common, &.{ "-c", "copy" }, format_flags, destination });
+            const args = try std.mem.concat(arena, []const u8, &.{ common, input, &.{ "-c", "copy" }, format_flags, destination });
             if (try self.runFfmpeg(args, null)) {
                 try self.openPreview(preview_path, ffmpeg, full_dir);
                 return;
@@ -153,17 +135,28 @@ const Session = struct {
             if (self.stopping.load(.acquire)) return error.PlayerClosed;
         }
 
+        const scaling = "scale=w=min(iw\\,1920):h=min(ih\\,1080):force_original_aspect_ratio=decrease:force_divisible_by=2";
+        const threads: []const []const u8 = &.{ "-filter_threads", "2", "-threads", "2" };
+        const mp4_audio: []const []const u8 = &.{ "-c:a", "aac", "-ac", "2" };
+        if (target == .mp4) {
+            if (download.detectH264Encoder(arena, self.app.env, ffmpeg)) |encoder| {
+                if (self.stopping.load(.acquire)) return error.PlayerClosed;
+                const options = try encoder.arguments(arena, scaling);
+                const args = try std.mem.concat(arena, []const u8, &.{ common, encoder.device, input, options, mp4_audio, threads, format_flags, destination });
+                if (self.runFfmpeg(args, preparation_limit / 2) catch false) {
+                    if (self.openPreview(preview_path, ffmpeg, full_dir)) |_| return else |_| {}
+                }
+            }
+            if (self.stopping.load(.acquire)) return error.PlayerClosed;
+        }
+
         const video_codec: []const []const u8 = if (target == .mp4)
-            &.{ "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-c:a", "aac", "-ac", "2" }
+            &.{ "-c:v", "libx264", "-preset", "veryfast", "-crf", "24" }
         else
-            &.{ "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "6", "-crf", "34", "-b:v", "0", "-c:a", "libopus", "-ac", "2" };
-        const scale: []const []const u8 = &.{
-            "-vf",             "scale=w=min(iw\\,1920):h=min(ih\\,1080):force_original_aspect_ratio=decrease:force_divisible_by=2",
-            "-pix_fmt",        "yuv420p",
-            "-filter_threads", "2",
-            "-threads",        "2",
-        };
-        const args = try std.mem.concat(arena, []const u8, &.{ common, video_codec, scale, format_flags, destination });
+            &.{ "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "6", "-crf", "34", "-b:v", "0" };
+        const audio_codec: []const []const u8 = if (target == .mp4) mp4_audio else &.{ "-c:a", "libopus", "-ac", "2" };
+        const scale: []const []const u8 = &.{ "-vf", scaling, "-pix_fmt", "yuv420p" };
+        const args = try std.mem.concat(arena, []const u8, &.{ common, input, video_codec, audio_codec, scale, threads, format_flags, destination });
         if (!try self.runFfmpeg(args, null)) return error.PreviewConversionFailed;
         try self.openPreview(preview_path, ffmpeg, full_dir);
     }
@@ -390,7 +383,7 @@ pub fn serve(app: App, id: u64, target: Target, transcode: bool, output: *std.Io
         }
         if (now - last_seen >= idle_limit) break;
         if (now >= preparation_limit and session.state.load(.acquire) == .preparing) break;
-        if (!try readable(server.stream, 250)) continue;
+        if (!try local_http.readable(server.stream, 250)) continue;
         const connection = try server.accept();
         if (session.clients.load(.acquire) >= max_clients) {
             connection.stream.close();
@@ -406,25 +399,10 @@ pub fn serve(app: App, id: u64, target: Target, transcode: bool, output: *std.Io
     }
 }
 
-fn readable(stream: std.net.Stream, timeout_ms: i32) !bool {
-    var fds = [_]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-    return try std.posix.poll(&fds, timeout_ms) != 0;
-}
-
 fn handleClient(session: *Session, stream: std.net.Stream) void {
     defer _ = session.clients.fetchSub(1, .release);
     defer stream.close();
-    if (builtin.os.tag == .windows) {
-        const limit: u32 = 2000;
-        std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&limit)) catch return;
-    } else {
-        const limit = std.posix.timeval{ .sec = 2, .usec = 0 };
-        std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&limit)) catch return;
-        if (builtin.os.tag == .macos) {
-            const enabled: c_int = 1;
-            std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, std.mem.asBytes(&enabled)) catch return;
-        }
-    }
+    local_http.configureSocket(stream) catch return;
     handleRequest(session, stream) catch {};
 }
 
@@ -445,19 +423,8 @@ const app_origin = switch (builtin.os.tag) {
 
 fn handleRequest(session: *Session, stream: std.net.Stream) !void {
     var buffer: [8192]u8 = undefined;
-    var socket_reader = stream.reader(&.{});
-    var received: usize = 0;
-    var timer = try std.time.Timer.start();
-    const length = while (!session.stopping.load(.acquire) and timer.read() < 2 * std.time.ns_per_s) {
-        if (std.mem.indexOf(u8, buffer[0..received], "\r\n\r\n")) |end| break end + 4;
-        if (received == buffer.len) return;
-        if (!try readable(stream, 100)) continue;
-        var destinations = [_][]u8{buffer[received..]};
-        const count = try socket_reader.interface().readVec(&destinations);
-        if (count == 0) return;
-        received += count;
-    } else return;
-    var reader = std.Io.Reader.fixed(buffer[0..length]);
+    const head = try local_http.readHead(stream, &buffer, &session.stopping) orelse return;
+    var reader = std.Io.Reader.fixed(head);
     var write_buffer: [4096]u8 = undefined;
     var writer = stream.writer(&write_buffer);
     var server = std.http.Server.init(&reader, &writer.interface);
@@ -546,84 +513,7 @@ fn authorize(session: *const Session, request: *const std.http.Server.Request) ?
     return .{ .route = target[path_offset + 1 ..], .origin = origin orelse app_origin };
 }
 
-const Range = struct { first: u64, last: u64 };
-
-fn parseRange(value: []const u8, size: u64) ?Range {
-    if (size == 0 or !std.mem.startsWith(u8, value, "bytes=")) return null;
-    const range = value["bytes=".len..];
-    if (std.mem.indexOfScalar(u8, range, ',') != null) return null;
-    const sep = std.mem.indexOfScalar(u8, range, '-') orelse return null;
-    if (sep == 0) {
-        const suffix = std.fmt.parseUnsigned(u64, range[1..], 10) catch return null;
-        if (suffix == 0) return null;
-        return .{ .first = size - @min(suffix, size), .last = size - 1 };
-    }
-    const first = std.fmt.parseUnsigned(u64, range[0..sep], 10) catch return null;
-    const last = if (sep + 1 == range.len) size - 1 else std.fmt.parseUnsigned(u64, range[sep + 1 ..], 10) catch return null;
-    if (first >= size or first > last) return null;
-    return .{ .first = first, .last = @min(last, size - 1) };
-}
-
-fn sendFile(session: *Session, request: *std.http.Server.Request, file: std.fs.File, mime: []const u8, cors_headers: CorsHeaders) !void {
-    const size = try file.getEndPos();
-    var headers = request.iterateHeaders();
-    var range_header: ?[]const u8 = null;
-    while (headers.next()) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "range")) {
-            range_header = header.value;
-            break;
-        }
-    }
-    var range_headers: [128]u8 = undefined;
-    const range: Range = if (range_header) |value| parseRange(value, size) orelse {
-        const content_range = try std.fmt.bufPrint(&range_headers, "bytes */{d}", .{size});
-        try request.respond("", .{
-            .status = .range_not_satisfiable,
-            .keep_alive = false,
-            .extra_headers = &(cors_headers ++ [_]std.http.Header{.{ .name = "Content-Range", .value = content_range }}),
-        });
-        return;
-    } else .{ .first = 0, .last = size -| 1 };
-    const partial = range_header != null;
-    const base_headers = cors_headers ++ [_]std.http.Header{
-        .{ .name = "Accept-Ranges", .value = "bytes" },
-        .{ .name = "Content-Type", .value = mime },
-    };
-    const full_headers = base_headers ++ [_]std.http.Header{.{
-        .name = "Content-Range",
-        .value = if (partial) try std.fmt.bufPrint(&range_headers, "bytes {d}-{d}/{d}", .{ range.first, range.last, size }) else "",
-    }};
-    var body_buffer: [4096]u8 = undefined;
-    const length = if (size == 0) 0 else range.last - range.first + 1;
-    var body = try request.respondStreaming(&body_buffer, .{
-        .content_length = length,
-        .respond_options = .{
-            .status = if (partial) .partial_content else .ok,
-            .keep_alive = false,
-            .extra_headers = if (partial) &full_headers else &base_headers,
-        },
-    });
-    if (request.head.method == .HEAD) return body.http_protocol_output.flush();
-    var remaining = length;
-    var offset = range.first;
-    var data: [64 * 1024]u8 = undefined;
-    while (remaining > 0) {
-        if (session.stopping.load(.acquire)) return;
-        const count = try file.pread(data[0..@intCast(@min(data.len, remaining))], offset);
-        if (count == 0) return error.EndOfStream;
-        try body.writer.writeAll(data[0..count]);
-        offset += count;
-        remaining -= count;
-    }
-    try body.end();
-}
-
-test "preview ranges clamp endpoints and reject multiple or invalid ranges" {
-    const expect = std.testing.expectEqual;
-    try expect(@as(?Range, .{ .first = 4, .last = 9 }), parseRange("bytes=4-", 10));
-    try expect(@as(?Range, .{ .first = 0, .last = 9 }), parseRange("bytes=0-99", 10));
-    try expect(@as(?Range, .{ .first = 6, .last = 9 }), parseRange("bytes=-4", 10));
-    try expect(@as(?Range, null), parseRange("bytes=10-", 10));
-    try expect(@as(?Range, null), parseRange("bytes=-0", 10));
-    try expect(@as(?Range, null), parseRange("bytes=0-1,4-9", 10));
+fn sendFile(session: *Session, request: *std.http.Server.Request, file: std.fs.File, mime: []const u8, headers: CorsHeaders) !void {
+    const response_headers = headers ++ [_]std.http.Header{.{ .name = "Content-Type", .value = mime }};
+    try local_http.sendFile(request, file, try file.getEndPos(), response_headers, &session.stopping);
 }

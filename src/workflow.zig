@@ -769,6 +769,14 @@ pub const App = struct {
                     else => return err,
                 }
                 const ffmpeg = try download.findFfmpeg(self.allocator, self.env, self.stderr);
+                if (std.ascii.eqlIgnoreCase(fs.path.extension(output), ".mp4")) {
+                    return download.convertMp4(self.allocator, self.env, ffmpeg, item.path, output) catch |err| switch (err) {
+                        error.PathAlreadyExists => self.report("Choose a new output filename. The selected file already exists.", .{}),
+                        error.ConversionOutputMissing => self.report("FFmpeg did not produce a converted file.", .{}),
+                        error.ConversionPublishFailed => self.report("Could not safely save the converted file to the selected folder.", .{}),
+                        else => err,
+                    };
+                }
                 return runProcess(self.allocator, self.env, &.{ ffmpeg, "-nostdin", "-n", "-i", item.path, output });
             },
         }
@@ -809,7 +817,7 @@ pub const App = struct {
         const files = if (limited) filtered.items else catalog.media;
         const tag = try subtitleLanguage(language);
         const sidecars = try media_library.searchSubtitles(self.allocator, files, query, tag);
-        return media_library.searchEmbedded(self.allocator, self.env, self.stderr, files, sidecars, query, tag);
+        return media_library.searchEmbedded(self.allocator, self.env, self.stderr, self.store, files, sidecars, query, tag);
     }
 
     pub fn playbackDetails(self: App, id: u64) !playback.Entry {
@@ -927,12 +935,74 @@ pub const App = struct {
         profiles: []state.Profile,
         subscriptions: []SavedSubscription,
         media: []state.Media,
+        playback: ?[]playback.Entry = null,
     };
     const SavedSubscription = struct { subscription: state.Subscription, archive: ?[]const u8 = null };
+    const PlaybackTarget = struct { original: []const u8, media: ?state.Media };
+    const PlaybackTargets = std.AutoHashMapUnmanaged(u64, PlaybackTarget);
+
+    const MovedRoot = struct {
+        old: []const u8,
+        new: []const u8,
+        canonical_old: ?[]const u8,
+
+        fn rebase(self: MovedRoot, allocator: Allocator, original: []const u8) !?[]const u8 {
+            const windows_paths = !fs.path.isAbsolutePosix(self.old);
+            if (windows_paths and !fs.path.isAbsoluteWindows(original)) return null;
+            if (!windows_paths and !fs.path.isAbsolutePosix(original)) return null;
+            const separators = if (windows_paths) "\\/" else "/";
+            var prefix = std.mem.tokenizeAny(u8, self.old, separators);
+            var suffix = std.mem.tokenizeAny(u8, original, separators);
+            var matches = true;
+            var prefix_end: usize = 0;
+            while (prefix.next()) |part| {
+                const current = suffix.next() orelse return null;
+                prefix_end = @intFromPtr(current.ptr) - @intFromPtr(original.ptr) + current.len;
+                matches = matches and (if (windows_paths) std.ascii.eqlIgnoreCase(part, current) else eq(u8, part, current));
+            }
+            if (!matches) {
+                const canonical_old = self.canonical_old orelse return null;
+                const candidate = original[0..prefix_end];
+                // Windows may store a short path such as RUNNER~1 while the
+                // user selects its long spelling. Plain path matching above
+                // also works after the original folder has been relocated.
+                if (candidate.len < 3 or !std.ascii.eqlIgnoreCase(self.old[0..2], candidate[0..2])) return null;
+                const canonical = windowsLocalRealPath(allocator, candidate) orelse return null;
+                defer allocator.free(canonical);
+                if (!std.ascii.eqlIgnoreCase(canonical_old, canonical)) return null;
+            }
+            var components: std.ArrayList([]const u8) = .empty;
+            defer components.deinit(allocator);
+            try components.append(allocator, self.new);
+            while (suffix.next()) |part| {
+                if (eq(u8, part, ".") or eq(u8, part, "..") or std.mem.indexOfScalar(u8, part, 0) != null) return error.InvalidBackupMediaPath;
+                if (builtin.os.tag == .windows and
+                    (std.mem.indexOfAny(u8, part, "\\/:") != null or part[part.len - 1] == '.' or part[part.len - 1] == ' '))
+                    return error.InvalidBackupMediaPath;
+                try components.append(allocator, part);
+            }
+            if (components.items.len == 1) return error.InvalidBackupMediaPath;
+            return try fs.path.join(allocator, components.items);
+        }
+    };
+
+    fn windowsLocalRealPath(allocator: Allocator, path: []const u8) ?[]u8 {
+        return if (builtin.os.tag == .windows) windows.longLocalPath(allocator, path) else null;
+    }
+
+    fn backupPathKey(allocator: Allocator, path: []const u8, moving: bool) ![]const u8 {
+        if (moving and std.mem.indexOfScalar(u8, path, '~') != null) {
+            if (windowsLocalRealPath(allocator, path)) |long| return long;
+        }
+        if (builtin.os.tag != .windows or std.mem.indexOfScalar(u8, path, '/') == null) return path;
+        const normalized = try allocator.dupe(u8, path);
+        std.mem.replaceScalar(u8, normalized, '/', '\\');
+        return normalized;
+    }
 
     pub fn backup(self: App, operation: cli.BackupAction) !u8 {
         switch (operation) {
-            .save => |destination| {
+            .save, .save_portable => |destination| {
                 const runner = try self.runnerLock();
                 defer runner.close();
                 const lock = try self.store.lock();
@@ -947,15 +1017,57 @@ pub const App = struct {
                         else => return err,
                     };
                 }
-                const backup_data: BackupDocument = .{ .profiles = data.profiles.items, .subscriptions = sources, .media = data.media.items };
-                try self.saveJsonFile(destination, backup_data);
+                if (operation == .save_portable) {
+                    const items = try self.collectBackupPlayback(data.media.items);
+                    try self.saveJsonFile(destination, .{
+                        .version = @as(u32, 2),
+                        .profiles = data.profiles.items,
+                        .subscriptions = sources,
+                        .media = data.media.items,
+                        .playback = items,
+                    });
+                } else {
+                    try self.saveJsonFile(destination, .{
+                        .version = @as(u32, 1),
+                        .profiles = data.profiles.items,
+                        .subscriptions = sources,
+                        .media = data.media.items,
+                    });
+                }
             },
-            .restore => |filename| try self.restoreBackup(filename),
+            .restore => |filename| try self.restoreBackup(filename, null),
+            .restore_moved => |request| try self.restoreMovedBackup(request.filename, request.old_root, request.new_root),
         }
         return 0;
     }
 
-    fn restoreBackup(self: App, filename: []const u8) !void {
+    fn collectBackupPlayback(self: App, media: []const state.Media) ![]playback.Entry {
+        const entries = try playback.load(self.store, self.allocator);
+        var catalog: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
+        defer catalog.deinit(self.allocator);
+        for (media) |item| try catalog.put(self.allocator, item.id, item.path);
+        var result: std.ArrayList(playback.Entry) = .empty;
+        for (entries.items) |item| {
+            const path = catalog.get(item.id) orelse continue;
+            if (!eq(u8, path, item.path)) continue;
+            try playback.validate(item);
+            try result.append(self.allocator, item);
+        }
+        return result.toOwnedSlice(self.allocator);
+    }
+
+    pub fn restoreMovedBackup(self: App, filename: []const u8, old: []const u8, new: []const u8) !void {
+        if (!fs.path.isAbsolutePosix(old) and !fs.path.isAbsoluteWindows(old)) {
+            return self.report("Enter the original absolute media folder from the backup.", .{});
+        }
+        try self.restoreBackup(filename, .{
+            .old = old,
+            .new = try paths.absolute(self.allocator, self.home, new),
+            .canonical_old = windowsLocalRealPath(self.allocator, old),
+        });
+    }
+
+    fn restoreBackup(self: App, filename: []const u8, move: ?MovedRoot) !void {
         const input_path = try paths.absolute(self.allocator, self.home, filename);
         const input = try fs.openFileAbsolute(input_path, .{});
         defer input.close();
@@ -964,7 +1076,8 @@ pub const App = struct {
         var json = std.json.Reader.init(self.allocator, &reader.interface);
         defer json.deinit();
         const payload = try std.json.parseFromTokenSourceLeaky(BackupDocument, self.allocator, &json, .{});
-        if (payload.version != 1) return self.report("Unsupported backup version", .{});
+        if (payload.version != 1 and payload.version != 2) return self.report("Unsupported backup version", .{});
+        if ((payload.version == 2) != (payload.playback != null)) return error.InvalidBackupPlayback;
 
         const worker = try self.runnerLock();
         defer worker.close();
@@ -983,17 +1096,45 @@ pub const App = struct {
                 try data.profiles.append(self.allocator, incoming);
             }
         }
+        var target_paths: std.StringHashMapUnmanaged(state.Media) = .empty;
+        defer target_paths.deinit(self.allocator);
+        var playback_targets: PlaybackTargets = .empty;
+        defer playback_targets.deinit(self.allocator);
+        const has_playback = if (payload.playback) |entries| entries.len != 0 else false;
+        var moved = false;
+        for (data.media.items) |item| {
+            const key = try backupPathKey(self.allocator, item.path, move != null);
+            _ = try target_paths.getOrPutValue(self.allocator, key, item);
+        }
         for (payload.media) |item| {
-            if (!fs.path.isAbsolute(item.path)) continue;
-            for (data.media.items) |existing| {
-                if (eq(u8, item.path, existing.path)) break;
-            } else {
-                var incoming = item;
-                incoming.id = try data.allocateId();
-                incoming.job_id = null;
-                try data.media.append(self.allocator, incoming);
+            var incoming = item;
+            if (move) |roots| {
+                if (try roots.rebase(self.allocator, item.path)) |new_path| {
+                    incoming.path = new_path;
+                    moved = true;
+                }
+            }
+            const absolute = fs.path.isAbsolute(incoming.path);
+            if (absolute) {
+                const key = try backupPathKey(self.allocator, incoming.path, move != null);
+                const target = try target_paths.getOrPut(self.allocator, key);
+                if (!target.found_existing) {
+                    incoming.id = try data.allocateId();
+                    incoming.job_id = null;
+                    try data.media.append(self.allocator, incoming);
+                    target.value_ptr.* = incoming;
+                } else incoming = target.value_ptr.*;
+            }
+            if (has_playback) {
+                const target = try playback_targets.getOrPut(self.allocator, item.id);
+                if (target.found_existing) return error.InvalidBackupPlayback;
+                target.value_ptr.* = .{
+                    .original = item.path,
+                    .media = if (absolute) incoming else null,
+                };
             }
         }
+        if (move != null and !moved) return self.report("No library paths matched the original folder. Use the absolute folder shown in the backup.", .{});
         for (payload.subscriptions) |saved| {
             var entry = saved.subscription;
             if (entry.name.len == 0 or entry.source.len == 0 or entry.every_hours == 0 or
@@ -1004,7 +1145,14 @@ pub const App = struct {
             entry.enabled = false;
             try data.subscriptions.append(self.allocator, entry);
         }
+        const restored_playback = if (payload.playback) |entries|
+            try self.restoreBackupPlayback(entries, playback_targets)
+        else
+            null;
         try self.store.save(data);
+        // An interrupted restore can be retried. Playback references are added
+        // only after the corresponding media entries have been published.
+        if (restored_playback) |entries| try playback.save(self.store, entries);
         // Keep sources paused until the user enables them. With state saved first,
         // a failed archive write can be retried without leaving orphan archives.
         for (payload.subscriptions) |saved| {
@@ -1014,6 +1162,45 @@ pub const App = struct {
             if (entry.enabled or !eq(u8, entry.source, saved.subscription.source)) continue;
             try self.restoreArchive(entry, contents);
         }
+    }
+
+    fn restoreBackupPlayback(
+        self: App,
+        incoming: []playback.Entry,
+        targets: PlaybackTargets,
+    ) !?[]playback.Entry {
+        if (incoming.len == 0) return null;
+        var local = try playback.load(self.store, self.allocator);
+        var local_indices: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        defer local_indices.deinit(self.allocator);
+        for (local.items, 0..) |item, index| try local_indices.put(self.allocator, item.id, index);
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(self.allocator);
+        var changed = false;
+        for (incoming) |item| {
+            try playback.validate(item);
+            const target = targets.get(item.id) orelse return error.InvalidBackupPlayback;
+            if (!eq(u8, target.original, item.path)) return error.InvalidBackupPlayback;
+            if ((try seen.getOrPut(self.allocator, item.id)).found_existing) return error.InvalidBackupPlayback;
+            const media = target.media orelse continue;
+            var remapped = item;
+            remapped.id = media.id;
+            remapped.path = media.path;
+            const destination = try local_indices.getOrPut(self.allocator, media.id);
+            if (!destination.found_existing) {
+                destination.value_ptr.* = local.items.len;
+                try local.append(self.allocator, remapped);
+            } else {
+                const local_entry = &local.items[destination.value_ptr.*];
+                if (eq(u8, local_entry.path, media.path)) {
+                    changed = (try playback.mergeBookmarks(self.allocator, local_entry, item.bookmarks)) or changed;
+                    continue;
+                }
+                local_entry.* = remapped;
+            }
+            changed = true;
+        }
+        return if (changed) local.items else null;
     }
 
     fn restoreArchive(self: App, subscription_entry: state.Subscription, contents: []const u8) !void {

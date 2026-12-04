@@ -27,6 +27,11 @@ def main():
 
         empty = request("snapshot")["data"]
         assert empty["jobs"] == [] and empty["worker_active"] is False
+        setup = request("setup_status")["data"]
+        assert setup["platform"] == {"darwin": "macos", "win32": "windows", "linux": "linux"}[sys.platform]
+        assert isinstance(setup["manager_available"], bool)
+        assert set(setup["missing"]) <= {"yt-dlp", "FFmpeg", "ffprobe", "Deno"}
+        assert not list(Path(directory).rglob("setup.lock"))
         if os.name != "nt":
             import fcntl
             with (Path(directory) / "allonsy" / "runner.lock").open("a") as worker:
@@ -173,6 +178,18 @@ def main():
         archive_name = "archive-" + hashlib.sha256(b"Videos\0https://example.com/feed").hexdigest() + ".txt"
         (Path(directory) / "allonsy" / archive_name).write_text("youtube example-media\n", encoding="utf-8")
         run_cli("backup", "save", str(backup))
+        legacy = json.loads(backup.read_text(encoding="utf-8"))
+        assert legacy["version"] == 1 and "playback" not in legacy
+        portable = Path(directory) / "backup-portable.json"
+        portable_cli = Path(directory) / "backup-portable-cli.json"
+        assert request("backup_save", output=str(portable), include_playback=True)["ok"]
+        run_cli("backup", "save-portable", str(portable_cli))
+        carried = json.loads(portable.read_text(encoding="utf-8"))
+        assert carried == json.loads(portable_cli.read_text(encoding="utf-8"))
+        assert carried["version"] == 2 and carried["playback"] == [{
+            "id": media_id, "path": updated["path"], "position_ms": 2500,
+            "bookmarks": [{"position_ms": 1250, "label": "Tide notes"}],
+        }]
         original = env["XDG_STATE_HOME"]
         env["XDG_STATE_HOME"] = str(Path(directory) / "restored")
         assert request("backup_restore", source=str(backup))["ok"]
@@ -187,6 +204,52 @@ def main():
         assert restored["subscriptions"][0]["enabled"] is False
         assert len(restored["media"]) == 1 and restored["media"][0]["tags"] == ["Coast", "field notes"]
         assert restored["media"][0]["notes"] == "Recorded at high tide."
+        restored_id = restored["media"][0]["id"]
+        assert restored_id != media_id
+        assert request("playback_details", id=restored_id)["data"]["position_ms"] == 0
+        assert request("backup_restore", source=str(portable))["ok"]
+        restored_playback = request("playback_details", id=restored_id)["data"]
+        assert restored_playback == {**carried["playback"][0], "id": restored_id}
+        assert request("playback_position", id=restored_id, position_ms=4000)["ok"]
+        assert request("playback_bookmark", id=restored_id, position_ms=1250, name="My local note")["ok"]
+        run_cli("backup", "restore", str(portable_cli))
+        assert request("playback_details", id=restored_id)["data"] == {
+            **restored_playback, "position_ms": 4000,
+            "bookmarks": [{"position_ms": 1250, "label": "My local note"}],
+        }
+        env["XDG_STATE_HOME"] = str(Path(directory) / "restored-invalid")
+        broken = Path(directory) / "backup-invalid-playback.json"
+        entries = [dict(carried["playback"][0], position_ms=40_000_000_000)]
+        broken.write_text(json.dumps(dict(carried, playback=entries)), encoding="utf-8")
+        assert not request("backup_restore", source=str(broken))["ok"]
+        assert request("snapshot")["data"]["media"] == []
+        env["XDG_STATE_HOME"] = str(Path(directory) / "restored-moved")
+        moved = Path(directory) / "Relocated library"
+        moved.mkdir()
+        moved_media = moved / path.name
+        moved_media.write_bytes(path.read_bytes())
+        run_cli("library", "import", str(moved_media))
+        moved_id = request("snapshot")["data"]["media"][0]["id"]
+        assert request("playback_bookmark", id=moved_id, position_ms=500, name="Local marker")["ok"]
+        before_move = request("snapshot")["data"]
+        wrong_root = request("backup_restore", source=str(portable), old_root=str(path.parent / "wrong"), new_root=str(moved))
+        assert not wrong_root["ok"] and "No library paths matched" in wrong_root["message"]
+        assert request("snapshot")["data"] == before_move
+        old_root = path.parent.resolve()
+        run_cli("backup", "restore-moved", str(portable), old_root.as_posix(), moved.resolve().as_posix())
+        moved_catalog = request("snapshot")["data"]["media"]
+        assert len(moved_catalog) == 1, (carried["media"], old_root, moved_catalog)
+        assert request("playback_details", id=moved_id)["data"]["bookmarks"] == [
+            {"position_ms": 500, "label": "Local marker"}, {"position_ms": 1250, "label": "Tide notes"},
+        ]
+        if os.name == "nt":
+            alternate = Path(directory) / "backup-alternate-separators.json"
+            media = [dict(record, path=Path(record["path"]).as_posix()) for record in legacy["media"]]
+            alternate.write_text(json.dumps(dict(legacy, media=media)), encoding="utf-8")
+            env["XDG_STATE_HOME"] = original
+            before = request("snapshot")["data"]["media"]
+            run_cli("backup", "restore", str(alternate))
+            assert request("snapshot")["data"]["media"] == before
         env["XDG_STATE_HOME"] = str(Path(directory) / "restore-with-existing-profile")
         run_cli("profile", "set", "Music", "--before-download", sys.executable)
         assert request("subscription_auto_check", enabled=True)["ok"]

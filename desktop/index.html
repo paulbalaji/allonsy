@@ -8,6 +8,8 @@
   <title>Allonsy</title>
   <link rel="stylesheet" href="app.css">
   <script src="app.js" defer></script>
+  <script src="qrcodegen-v1.8.0-es6.js" defer></script>
+  <script src="transfer.js" defer></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -26,6 +28,18 @@
     <p id="notice" class="notice" role="status" hidden></p>
     <section class="page" id="downloads">
       <header><h1>Downloads</h1><p>Add a video, playlist or YouTube ID to your queue.</p></header>
+      <section id="download-setup" class="panel auxiliary" aria-labelledby="download-setup-title" hidden>
+        <div class="section-heading">
+          <div><h2 id="download-setup-title">Set up download tools</h2><p id="download-setup-status" role="status"></p></div>
+          <div class="actions">
+            <button id="setup-guide" type="button" hidden>Setup guide</button>
+            <button id="setup-check" type="button">Check again</button>
+            <button id="setup-install" class="primary" type="button" hidden>Install download tools</button>
+          </div>
+        </div>
+        <p id="download-setup-help"></p>
+        <p id="download-setup-error" role="alert" hidden></p>
+      </section>
       <form id="composer" class="panel composer">
         <label class="source-label" for="source">Source</label>
         <div class="source-row">
@@ -199,6 +213,7 @@
       <section class="section">
         <div class="section-heading"><h2>Saved profiles</h2>
           <div class="actions">
+            <label class="backup-playback"><input id="backup-playback" type="checkbox">Include playback and bookmarks</label>
             <button id="backup-save" type="button">Save backup</button>
             <button id="backup-restore" type="button">Restore backup</button>
             <button id="new-profile" class="primary">New profile</button>
@@ -206,6 +221,19 @@
         </div>
         <div id="profile-list" class="panel rows"></div>
       </section>
+      <form id="backup-restore-form" class="panel auxiliary" hidden>
+        <div class="section-heading"><div><h2 id="backup-restore-title" tabindex="-1">Restore backup</h2><p id="backup-restore-file"></p></div>
+          <div class="actions"><button id="backup-restore-cancel" type="button">Cancel</button><button class="primary" type="submit">Restore</button></div>
+        </div>
+        <details>
+          <summary>Files moved to a different folder</summary>
+          <div class="backup-roots">
+            <label>Original folder<input id="backup-old-root" type="text" autocomplete="off" spellcheck="false"></label>
+            <button id="backup-new-root" type="button">Choose new folder</button>
+            <span class="path" id="backup-new-root-name"></span>
+          </div>
+        </details>
+      </form>
       <form id="profile-editor" class="panel auxiliary" hidden>
         <div class="section-heading"><h2 id="profile-editor-title">New profile</h2><button id="cancel-profile" type="button">Cancel</button></div>
         <div class="settings-row">
@@ -247,6 +275,29 @@
         <div id="subscription-list" class="panel rows"></div>
       </section>
     </section>
+    <dialog id="phone-transfer" aria-labelledby="phone-transfer-title" aria-describedby="phone-transfer-file">
+      <h2 id="phone-transfer-title">Send to phone</h2>
+      <p id="phone-transfer-file"></p>
+      <form id="phone-transfer-settings">
+        <p>Connect both devices to the same trusted Wi-Fi or private network. Anyone with the link on that network can save this file for 10 minutes.</p>
+        <label id="phone-transfer-network" hidden>Computer’s network address<select id="phone-transfer-address"></select></label>
+        <div class="actions">
+          <button id="cancel-phone-transfer" type="button" autofocus>Cancel</button>
+          <button id="start-phone-transfer" class="primary" type="submit" disabled>Start sharing</button>
+        </div>
+      </form>
+      <div id="phone-transfer-result" hidden>
+        <p>Scan with your phone’s camera to download. Keep Allonsy and this share open until the download finishes.</p>
+        <canvas id="phone-transfer-code" role="img" aria-label="Download QR code"></canvas>
+        <label>Download link<input id="phone-transfer-url" type="text" readonly spellcheck="false"></label>
+        <div class="actions">
+          <time id="phone-transfer-countdown" aria-label="Time remaining"></time>
+          <button id="copy-phone-transfer-url" type="button">Copy link</button>
+          <button id="stop-phone-transfer" class="primary" type="button">Stop sharing</button>
+        </div>
+      </div>
+      <p id="phone-transfer-status" role="status"></p>
+    </dialog>
   </main>
 
   <template id="options-template">

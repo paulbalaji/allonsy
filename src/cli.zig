@@ -67,7 +67,7 @@ pub const help = wordmark ++ "\n" ++ usage ++
     \\
 ++ download_options_help;
 
-pub const version = "Allonsy 3.3.0\n";
+pub const version = "Allonsy 3.4.0\n";
 
 pub const DownloadRequest = struct {
     sources: []const []const u8,
@@ -137,7 +137,12 @@ pub const Action = union(enum) {
     invalid: []const u8,
 };
 
-pub const BackupAction = union(enum) { save: []const u8, restore: []const u8 };
+pub const BackupAction = union(enum) {
+    save: []const u8,
+    save_portable: []const u8,
+    restore: []const u8,
+    restore_moved: struct { filename: []const u8, old_root: []const u8, new_root: []const u8 },
+};
 
 const Operation = enum {
     download,
@@ -180,7 +185,9 @@ const Operation = enum {
     subscription_remove,
     subscription_active,
     backup_save,
+    backup_save_portable,
     backup_restore,
+    backup_restore_moved,
 };
 
 const Arity = enum {
@@ -188,6 +195,7 @@ const Arity = enum {
     optional,
     one,
     two,
+    three,
     one_to_three,
     one_or_more,
 
@@ -197,6 +205,7 @@ const Arity = enum {
             .optional => count <= 1,
             .one => count == 1,
             .two => count == 2,
+            .three => count == 3,
             .one_to_three => count >= 1 and count <= 3,
             .one_or_more => count != 0,
         };
@@ -284,7 +293,9 @@ const subscription_commands = [_]Command{
 };
 const backup_commands = [_]Command{
     .{ .usage = "save FILE", .operation = .backup_save, .arity = .one },
+    .{ .usage = "save-portable FILE", .operation = .backup_save_portable, .arity = .one },
     .{ .usage = "restore FILE", .operation = .backup_restore, .arity = .one },
+    .{ .usage = "restore-moved FILE OLD_ROOT NEW_ROOT", .operation = .backup_restore_moved, .arity = .three },
 };
 
 const Group = enum {
@@ -315,7 +326,8 @@ const Group = enum {
                 "Set replaces the settings for NAME. Select a saved profile with --profile on download or queue add.\n",
             .subscription => result ++ "\nThe default interval is 24 hours. Run with no name to check due subscriptions, or pass a name to check it now.\n",
             .library => result ++ "\nGive OUTPUT a file extension for conversion. Forget removes the library record and keeps the file.\n",
-            .backup => result ++ "\nRestore adds missing entries and keeps existing entries with the same name or path.\n",
+            .backup => result ++ "\nSave-portable includes playback positions and bookmarks. Backups contain library records, not the media files.\n" ++
+                "Restore adds missing entries and keeps existing entries with the same name or path.\n",
         };
     }
 };
@@ -586,7 +598,9 @@ fn makeAction(
             .enabled = if (std.mem.eql(u8, args[1], "on")) true else if (std.mem.eql(u8, args[1], "off")) false else return .{ .invalid = "active expects on or off" },
         } } },
         .backup_save => .{ .backup = .{ .save = args[0] } },
+        .backup_save_portable => .{ .backup = .{ .save_portable = args[0] } },
         .backup_restore => .{ .backup = .{ .restore = args[0] } },
+        .backup_restore_moved => .{ .backup = .{ .restore_moved = .{ .filename = args[0], .old_root = args[1], .new_root = args[2] } } },
     };
 }
 
