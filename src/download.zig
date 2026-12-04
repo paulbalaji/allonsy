@@ -357,6 +357,27 @@ pub fn inspect(allocator: Allocator, env: *const std.process.EnvMap, programs: P
 
 pub fn probeMedia(allocator: Allocator, env: *const std.process.EnvMap, stderr: *std.Io.Writer, path: []const u8) ![]u8 {
     const ffprobe = try findFfprobe(allocator, env, stderr);
+    return collectMedia(allocator, env, &.{
+        ffprobe,                                                                                                                                                                                                                         "-v",   "error",             "-max_alloc",        "134217728",
+        "-protocol_whitelist",                                                                                                                                                                                                           "file", "-format_whitelist", local_media_formats, "-show_entries",
+        "format=format_name,duration,bit_rate:format_tags=title,artist,album,genre,date:stream=index,codec_type,codec_name,width,height,sample_rate,channels:stream_tags=language,title:chapter=start_time,end_time:chapter_tags=title", "-of",  "json",              "-i",                path,
+    }, 2 * 1024 * 1024);
+}
+
+const local_media_formats = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,mpeg,mpegts,flv,ogg,mp3,wav,flac,aac,aiff,ape,amr,ac3,dsf,tta,wv";
+
+pub fn extractSubtitle(allocator: Allocator, env: *const std.process.EnvMap, ffmpeg: []const u8, path: []const u8, stream: u32) ![]u8 {
+    var buffer: [32]u8 = undefined;
+    const mapping = try std.fmt.bufPrint(&buffer, "0:{d}", .{stream});
+    return collectMedia(allocator, env, &.{
+        ffmpeg,                "-v",        "error",             "-nostdin",          "-max_alloc", "134217728",
+        "-protocol_whitelist", "file,pipe", "-format_whitelist", local_media_formats, "-i",         path,
+        "-map",                mapping,     "-c:s",              "webvtt",            "-f",         "webvtt",
+        "pipe:1",
+    }, 4 * 1024 * 1024);
+}
+
+fn collectMedia(allocator: Allocator, env: *const std.process.EnvMap, args: []const []const u8, limit: usize) ![]u8 {
     const Deadline = struct {
         timer: std.time.Timer,
 
@@ -366,7 +387,7 @@ pub fn probeMedia(allocator: Allocator, env: *const std.process.EnvMap, stderr: 
             return if (timer.read() >= 15 * std.time.ns_per_s) .cancel else null;
         }
     };
-    const buffer = try allocator.alloc(u8, 2 * 1024 * 1024);
+    const buffer = try allocator.alloc(u8, limit);
     defer allocator.free(buffer);
     var output = std.Io.Writer.fixed(buffer);
     var diagnostics: std.Io.Writer.Discarding = .init(&.{});
@@ -375,23 +396,7 @@ pub fn probeMedia(allocator: Allocator, env: *const std.process.EnvMap, stderr: 
     var key: [16]u8 = undefined;
     std.crypto.random.bytes(&key);
     const process_group = std.fmt.bytesToHex(key, .lower);
-    const status = try runHook(allocator, env, &.{
-        ffprobe,
-        "-v",
-        "error",
-        "-max_alloc",
-        "134217728",
-        "-protocol_whitelist",
-        "file",
-        "-format_whitelist",
-        "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,mpeg,mpegts,flv,ogg,mp3,wav,flac,aac,aiff,ape,amr,ac3,dsf,tta,wv",
-        "-show_entries",
-        "format=format_name,duration,bit_rate:format_tags=title,artist,album,genre,date:stream=index,codec_type,codec_name,width,height,sample_rate,channels:stream_tags=language,title:chapter=start_time,end_time:chapter_tags=title",
-        "-of",
-        "json",
-        "-i",
-        path,
-    }, &output, .{
+    const status = try runHook(allocator, env, args, &output, .{
         .log = &diagnostics.writer,
         .stderr = &diagnostics.writer,
         .results_path = "",

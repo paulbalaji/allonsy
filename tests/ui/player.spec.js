@@ -90,3 +90,42 @@ test("a decoder error requests one compatible preview and reports preparation fa
   expect(desktop.calls.filter(({ op }) => op === "player_open").map(({ transcode }) => transcode)).toEqual([false, true]);
   await expect(page.getByRole("button", { name: "Open file" })).toBeVisible();
 });
+
+test("restores progress, saves a bookmark, and opens a search hit at its time", async ({ page, desktop }) => {
+  const audio = wavFixture();
+  let position_ms = 650;
+  let bookmarks = [];
+  const file = { id: 37, path: "/fixture/Field recording.wav" };
+  await page.route(`${endpoint}**`, route => {
+    const resource = route.request().url().slice(endpoint.length);
+    const headers = { "Access-Control-Allow-Origin": "*" };
+    if (resource === "status") return route.fulfill({ headers, json: { state: "ready", subtitle: false } });
+    if (resource === "media") return route.fulfill({ headers, body: audio, contentType: "audio/wav" });
+    return route.fulfill({ headers, status: 204 });
+  });
+  desktop.state.media.push(file);
+  desktop.handlers.set("player_open", () => ({ endpoint }));
+  desktop.handlers.set("playback_details", () => ({ position_ms, bookmarks }));
+  desktop.handlers.set("playback_position", data => { position_ms = data.position_ms; });
+  desktop.handlers.set("playback_bookmark", data => {
+    bookmarks = [{ position_ms: data.position_ms, label: data.name }];
+    return { position_ms, bookmarks };
+  });
+  desktop.handlers.set("library_search_bookmarks", () => bookmarks.map(mark => ({ id: file.id, ...mark })));
+  await page.getByRole("button", { name: "Library", exact: true }).click();
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  const media = page.locator("#library-player-media");
+  await expect.poll(() => media.evaluate(video => video.currentTime)).toBeGreaterThanOrEqual(0.65);
+  await media.evaluate(video => { video.pause(); video.currentTime = 1.25; });
+  await page.locator("#library-player-bookmarks summary").click();
+  await page.getByLabel("Add bookmark").fill("Harbour entrance");
+  await page.getByRole("button", { name: "Save at current time" }).click();
+  await expect(page.getByText("Bookmark saved.")).toBeVisible();
+  await page.getByRole("button", { name: "Close player" }).click();
+  await expect.poll(() => position_ms).toBe(1250);
+  await page.getByText("Search bookmarks", { exact: true }).click();
+  await page.getByLabel("Bookmark label").fill("harbour");
+  await page.getByRole("button", { name: "Find bookmarks" }).click();
+  await page.getByRole("button", { name: "Harbour entrance · 0:01" }).click();
+  await expect.poll(() => media.evaluate(video => video.currentTime)).toBeGreaterThanOrEqual(1.25);
+});

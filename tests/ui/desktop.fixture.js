@@ -23,7 +23,10 @@ export const test = base.extend({
       jobs: [], media: [], profiles: [], subscriptions: [], worker_active: false,
       home: "/fixture", destination: "/fixture/Movies",
     };
-    const handlers = new Map();
+    const handlers = new Map([
+      ["playback_details", () => ({ position_ms: 0, bookmarks: [] })],
+      ["playback_position", () => null],
+    ]);
     const calls = [];
     const errors = [];
 

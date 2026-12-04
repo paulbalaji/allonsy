@@ -55,4 +55,10 @@ test("searches subtitle phrases and lists matching files at the caption time", a
   await expect(page.getByRole("button", { name: "Field recording.mkv · 2.5s" })).toBeVisible();
   await expect(page.getByText("Field recording.en.vtt")).toBeVisible();
   expect(desktop.calls).toContainEqual({ op: "library_search_subtitles", source: "coastal survey" });
+  await page.getByLabel("Subtitle language", { exact: true }).fill("en");
+  await page.getByLabel("Include embedded text subtitles").check();
+  await page.getByRole("button", { name: "Find captions" }).click();
+  await expect.poll(() => desktop.calls).toContainEqual({
+    op: "library_search_subtitles", source: "coastal survey", language: "en", embedded: true,
+  });
 });

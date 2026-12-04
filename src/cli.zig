@@ -67,7 +67,7 @@ pub const help = wordmark ++ "\n" ++ usage ++
     \\
 ++ download_options_help;
 
-pub const version = "Allonsy 3.2.0\n";
+pub const version = "Allonsy 3.3.0\n";
 
 pub const DownloadRequest = struct {
     sources: []const []const u8,
@@ -95,6 +95,8 @@ pub const LibraryAction = union(enum) {
     metrics,
     metadata: u64,
     search_subtitles: []const u8,
+    search_embedded_subtitles: struct { query: []const u8, language: []const u8 },
+    bookmarks: ?[]const u8,
     import_file: []const u8,
     favorite: struct { id: u64, enabled: bool },
     details: struct { id: u64, tags: ?[]const u8 = null, notes: ?[]const u8 = null },
@@ -157,6 +159,8 @@ const Operation = enum {
     library_metrics,
     library_metadata,
     library_search_subtitles,
+    library_search_embedded_subtitles,
+    library_bookmarks,
     library_import,
     library_favorite,
     library_tags,
@@ -184,6 +188,7 @@ const Arity = enum {
     optional,
     one,
     two,
+    one_or_two,
     one_or_more,
 
     fn accepts(arity: Arity, count: usize) bool {
@@ -192,6 +197,7 @@ const Arity = enum {
             .optional => count <= 1,
             .one => count == 1,
             .two => count == 2,
+            .one_or_two => count == 1 or count == 2,
             .one_or_more => count != 0,
         };
     }
@@ -251,6 +257,8 @@ const library_commands = [_]Command{
     .{ .usage = "metrics", .operation = .library_metrics, .arity = .none },
     .{ .usage = "metadata ID", .operation = .library_metadata, .arity = .one },
     .{ .usage = "search-subtitles QUERY", .operation = .library_search_subtitles, .arity = .one },
+    .{ .usage = "search-embedded-subtitles QUERY [LANGUAGE]", .operation = .library_search_embedded_subtitles, .arity = .one_or_two },
+    .{ .usage = "bookmarks [QUERY]", .operation = .library_bookmarks, .arity = .optional },
     .{ .usage = "import FILE", .operation = .library_import, .arity = .one },
     .{ .usage = "favorite ID on|off", .operation = .library_favorite, .arity = .two },
     .{ .usage = "tags ID TAGS", .operation = .library_tags, .arity = .two },
@@ -542,6 +550,11 @@ fn makeAction(
         .library_metrics => .{ .library = .metrics },
         .library_metadata => .{ .library = .{ .metadata = try parsePositiveInt(args[0]) } },
         .library_search_subtitles => .{ .library = .{ .search_subtitles = args[0] } },
+        .library_search_embedded_subtitles => .{ .library = .{ .search_embedded_subtitles = .{
+            .query = args[0],
+            .language = if (args.len == 2) args[1] else "",
+        } } },
+        .library_bookmarks => .{ .library = .{ .bookmarks = if (args.len == 0) null else args[0] } },
         .library_import => .{ .library = .{ .import_file = args[0] } },
         .library_favorite => .{ .library = .{ .favorite = .{
             .id = try parsePositiveInt(args[0]),

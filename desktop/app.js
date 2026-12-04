@@ -435,11 +435,16 @@ async function searchLibrarySubtitles(event) {
   const submit = $("button[type=submit]", form);
   const status = $("#library-subtitle-status");
   const results = $("#library-subtitle-results");
+  const language = form.elements.namedItem("language").value.trim();
+  const embedded = form.elements.namedItem("embedded").checked;
+  const search = { source: query };
+  if (language) search.language = language;
+  if (embedded) search.embedded = true;
   submit.disabled = true;
-  status.textContent = "Searching subtitle files…";
+  status.textContent = embedded ? "Searching files and embedded subtitle tracks…" : "Searching subtitle files…";
   results.replaceChildren();
   try {
-    const matches = await request("library_search_subtitles", { source: query });
+    const matches = await request("library_search_subtitles", search);
     const files = new Map(snapshot.media.map(file => [file.id, file]));
     for (const match of matches) {
       const file = files.get(match.id);
@@ -464,6 +469,11 @@ const mediaPlayer = $("#library-player-media");
 const playerStatus = $("#library-player-status");
 const playerChapters = $("#library-player-chapters");
 const playerTranscript = $("#library-player-transcript");
+const playerBookmarks = $("#library-player-bookmarks");
+const seekControl = $("#library-player-seek");
+const timeline = $("#library-player-timeline");
+const hoverPreview = $("#library-player-hover");
+const positionWrites = new Map();
 let playableFiles = [];
 let playback = null;
 
@@ -492,13 +502,17 @@ function stopPreview(endpoint) {
 function releasePreview(session) {
   session.controller.abort();
   window.clearTimeout(session.timer);
+  window.clearTimeout(session.hoverTimer);
   stopPreview(session.endpoint);
   session.endpoint = "";
   mediaPlayer.removeAttribute("src");
   mediaPlayer.replaceChildren();
   mediaPlayer.load();
   mediaPlayer.hidden = true;
-  for (const details of [playerChapters, playerTranscript]) {
+  timeline.hidden = true;
+  hoverPreview.hidden = true;
+  $("img", hoverPreview).removeAttribute("src");
+  for (const details of [playerChapters, playerTranscript, playerBookmarks]) {
     details.hidden = true;
     details.open = false;
     $("div", details).replaceChildren();
@@ -508,8 +522,85 @@ function releasePreview(session) {
 function releasePlayback() {
   if (!playback) return;
   const session = playback;
+  savePlaybackPosition(session);
   playback = null;
   releasePreview(session);
+}
+
+function savePlaybackPosition(session, finished = false) {
+  if (!session?.activated) return;
+  const position = finished || mediaPlayer.ended ? 0 : Math.round(mediaPlayer.currentTime * 1000);
+  if (!Number.isSafeInteger(position) || position < 0 || position === session.position) return;
+  session.position = position;
+  const id = session.file.id;
+  const previous = positionWrites.get(id);
+  const submit = () => request("playback_position", { id, position_ms: position });
+  const write = (previous ? previous.then(submit) : submit())
+    .catch(() => {
+      if (playback === session && session.position === position) session.position = null;
+    })
+    .finally(() => { if (positionWrites.get(id) === write) positionWrites.delete(id); });
+  positionWrites.set(id, write);
+}
+
+async function searchLibraryBookmarks(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const status = $("#library-bookmark-status");
+  const results = $("#library-bookmark-results");
+  const submit = $("button[type=submit]", form);
+  submit.disabled = true;
+  status.textContent = "Searching bookmarks…";
+  results.replaceChildren();
+  try {
+    const hits = await request("library_search_bookmarks", { source: form.elements.namedItem("query").value.trim() });
+    const files = new Map(snapshot.media.map(file => [file.id, file]));
+    for (const hit of hits) {
+      const file = files.get(hit.id);
+      if (!file) continue;
+      const seconds = hit.position_ms / 1000;
+      const result = element("li");
+      result.append(button(`${hit.label} · ${playerTimestamp(seconds)}`, () => playLibraryFile(file, { startAt: seconds })),
+        element("span", "item-detail", fileName(file.path)));
+      results.append(result);
+    }
+    status.textContent = results.childElementCount ? "" : "No matching bookmarks.";
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+function renderPlayerBookmarks(session) {
+  const list = $("#library-player-bookmark-list");
+  showPlayerIndex(list, session.bookmarks.map(mark => ({
+    seconds: mark.position_ms / 1000,
+    label: mark.label,
+    remove: () => changePlayerBookmark(session, mark.position_ms, null),
+  })), "No bookmarks yet.");
+}
+
+async function changePlayerBookmark(session, position_ms, label) {
+  if (!session?.activated || session.changingBookmark) return;
+  const status = $("#library-player-bookmark-status");
+  const form = $("#library-player-bookmark-form");
+  const submit = $("button[type=submit]", form);
+  session.changingBookmark = true;
+  submit.disabled = true;
+  try {
+    const data = await request("playback_bookmark", { id: session.file.id, position_ms, name: label });
+    if (playback !== session) return;
+    session.bookmarks = data.bookmarks;
+    status.textContent = label === null ? "Bookmark removed." : "Bookmark saved.";
+    if (label !== null) form.reset();
+    renderPlayerBookmarks(session);
+  } catch (error) {
+    if (playback === session) status.textContent = error.message;
+  } finally {
+    if (playback === session) submit.disabled = false;
+    session.changingBookmark = false;
+  }
 }
 
 function closePlayer(restoreFocus = false) {
@@ -521,6 +612,8 @@ function closePlayer(restoreFocus = false) {
 
 function failPreview(session, message) {
   if (playback !== session) return;
+  savePlaybackPosition(session);
+  session.activated = false;
   releasePreview(session);
   playerStatus.textContent = message;
 }
@@ -529,6 +622,24 @@ function seekPreview(seconds) {
   if (Number.isFinite(seconds) && Number.isFinite(mediaPlayer.duration)) {
     mediaPlayer.currentTime = Math.min(Math.max(0, seconds), mediaPlayer.duration);
   }
+}
+
+function showTimelinePreview(seconds) {
+  const session = playback;
+  const duration = mediaPlayer.duration;
+  if (!session?.endpoint || !Number.isFinite(duration) || duration <= 0) return;
+  const image = $("img", hoverPreview);
+  hoverPreview.hidden = false;
+  $("output", hoverPreview).textContent = playerTimestamp(seconds);
+  const step = Math.max(1, Math.ceil(duration / 24));
+  const frame = Math.floor(Math.min(seconds, Math.max(0, duration - 0.2)) / step) * step;
+  if (session.hoverFrame === frame) return;
+  session.hoverFrame = frame;
+  window.clearTimeout(session.hoverTimer);
+  image.hidden = true;
+  session.hoverTimer = window.setTimeout(() => {
+    if (playback === session && !hoverPreview.hidden) image.src = session.endpoint + "thumbnail/" + frame;
+  }, 140);
 }
 
 function playerTimestamp(seconds) {
@@ -545,13 +656,18 @@ function showPlayerIndex(panel, entries, empty) {
     return;
   }
   const list = element("ol");
-  for (const { seconds, label } of entries) {
+  for (const { seconds, label, remove } of entries) {
     const row = element("li");
     const control = button("", () => seekPreview(seconds));
     const time = element("time", "", playerTimestamp(seconds));
     time.dateTime = `PT${Math.max(0, seconds)}S`;
     control.append(time, element("span", "", label));
     row.append(control);
+    if (remove) {
+      const deletion = button("Remove", remove);
+      deletion.setAttribute("aria-label", `Remove bookmark ${label}`);
+      row.append(deletion);
+    }
     list.append(row);
   }
   panel.replaceChildren(list);
@@ -625,15 +741,26 @@ async function checkPreview(session) {
         track.src = session.endpoint + "captions.vtt";
         mediaPlayer.append(track);
       }
-      mediaPlayer.addEventListener("loadedmetadata", () => {
+      mediaPlayer.addEventListener("loadedmetadata", async () => {
+        const saved = await session.details;
+        if (playback !== session || session.controller.signal.aborted) return;
         playerChapters.hidden = false;
         playerTranscript.hidden = !state.subtitle;
-        if (session.startAt) seekPreview(session.startAt);
+        session.position = saved.position_ms;
+        session.bookmarks = saved.bookmarks;
+        session.activated = true;
+        const start = session.startAt ?? saved.position_ms / 1000;
+        if (start > 0 && start < mediaPlayer.duration) seekPreview(start);
+        playerBookmarks.hidden = false;
+        renderPlayerBookmarks(session);
+        seekControl.max = mediaPlayer.duration;
+        seekControl.value = mediaPlayer.currentTime;
+        timeline.hidden = !Number.isFinite(mediaPlayer.duration) || mediaPlayer.duration <= 0 || !mediaPlayer.videoWidth;
+        mediaPlayer.play().catch(() => {});
       }, { once: true, signal: session.controller.signal });
       mediaPlayer.hidden = false;
       mediaPlayer.src = session.endpoint + "media";
       playerStatus.textContent = "";
-      mediaPlayer.play().catch(() => {});
     }
     session.timer = window.setTimeout(() => checkPreview(session), session.ready ? 15_000 : 500);
   } catch (error) {
@@ -641,9 +768,12 @@ async function checkPreview(session) {
   }
 }
 
-async function playLibraryFile(file, { transcode = false, startAt = 0 } = {}) {
+async function playLibraryFile(file, { transcode = false, startAt } = {}) {
   releasePlayback();
-  const session = { file, transcode, startAt, controller: new AbortController() };
+  const details = Promise.resolve(positionWrites.get(file.id))
+    .then(() => request("playback_details", { id: file.id }))
+    .catch(() => ({ position_ms: 0, bookmarks: [] }));
+  const session = { file, transcode, startAt, details, lastProgress: Date.now(), controller: new AbortController() };
   playback = session;
   playerPanel.hidden = false;
   const title = $("#library-player-title");
@@ -651,6 +781,9 @@ async function playLibraryFile(file, { transcode = false, startAt = 0 } = {}) {
   title.focus();
   playerPanel.scrollIntoView({ block: "nearest" });
   playerStatus.textContent = transcode ? "Preparing a compatible preview…" : "Preparing playback…";
+  $("#library-player-bookmark-status").textContent = "";
+  $("#library-player-bookmark-form").reset();
+  $("#library-player-bookmark-form button").disabled = false;
   mediaPlayer.toggleAttribute("data-audio", /\.(?:aac|flac|m4a|mp3|oga|ogg|opus|wav)$/i.test(file.path));
   updatePlayerNavigation();
   try {
@@ -677,7 +810,48 @@ mediaPlayer.addEventListener("error", () => {
   else playLibraryFile(session.file, { transcode: true, startAt: mediaPlayer.currentTime || session.startAt });
 });
 mediaPlayer.addEventListener("ended", () => {
+  savePlaybackPosition(playback, true);
   if ($("#autoplay-library-files").checked) playRelativeFile(1);
+});
+mediaPlayer.addEventListener("pause", () => savePlaybackPosition(playback));
+mediaPlayer.addEventListener("timeupdate", () => {
+  const session = playback;
+  if (!session?.activated) return;
+  if (!session.draggingTimeline) seekControl.value = mediaPlayer.currentTime;
+  if (Date.now() - session.lastProgress >= 5000) {
+    session.lastProgress = Date.now();
+    savePlaybackPosition(session);
+  }
+});
+seekControl.addEventListener("input", () => {
+  const seconds = Number(seekControl.value);
+  seekPreview(seconds);
+  showTimelinePreview(seconds);
+});
+seekControl.addEventListener("pointerdown", () => { if (playback) playback.draggingTimeline = true; });
+window.addEventListener("pointerup", () => { if (playback) playback.draggingTimeline = false; });
+window.addEventListener("pointercancel", () => { if (playback) playback.draggingTimeline = false; });
+seekControl.addEventListener("pointermove", event => {
+  const rect = seekControl.getBoundingClientRect();
+  const fraction = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+  showTimelinePreview(fraction * mediaPlayer.duration);
+});
+function hideTimelinePreview() {
+  hoverPreview.hidden = true;
+  if (playback) {
+    window.clearTimeout(playback.hoverTimer);
+    playback.hoverFrame = null;
+  }
+}
+seekControl.addEventListener("pointerleave", hideTimelinePreview);
+seekControl.addEventListener("blur", hideTimelinePreview);
+$("img", hoverPreview).addEventListener("load", event => { event.currentTarget.hidden = false; });
+$("img", hoverPreview).addEventListener("error", event => { event.currentTarget.hidden = true; });
+$("#library-player-bookmark-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const seconds = mediaPlayer.currentTime;
+  const label = event.currentTarget.elements.namedItem("label").value.trim() || playerTimestamp(seconds);
+  changePlayerBookmark(playback, Math.round(seconds * 1000), label);
 });
 $("#close-library-player").addEventListener("click", () => closePlayer(true));
 $("#previous-library-file").addEventListener("click", () => playRelativeFile(-1));
@@ -1014,6 +1188,7 @@ updateClipboardHint();
 for (const control of $$("[data-page]")) control.addEventListener("click", () => goTo(control.dataset.page));
 $("#search").addEventListener("input", renderLibrary);
 $("#library-subtitle-search").addEventListener("submit", searchLibrarySubtitles);
+$("#library-bookmark-search").addEventListener("submit", searchLibraryBookmarks);
 $("#library-group").addEventListener("change", () => {
   fileDatesKey = null;
   renderLibrary();

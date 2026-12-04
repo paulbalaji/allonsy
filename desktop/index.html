@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; media-src http://127.0.0.1:*; connect-src http://127.0.0.1:*; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' http://127.0.0.1:*; font-src 'self'; media-src http://127.0.0.1:*; connect-src http://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Allonsy</title>
   <link rel="stylesheet" href="app.css">
@@ -132,9 +132,20 @@
         <summary>Search subtitles</summary>
         <form id="library-subtitle-search">
           <label>Caption phrase<input name="query" type="search" maxlength="512" required></label>
+          <label>Subtitle language<input name="language" maxlength="35" placeholder="Any language, or e.g. en-GB"></label>
+          <div class="checkboxes"><label><input name="embedded" type="checkbox"> Include embedded text subtitles</label></div>
           <button type="submit">Find captions</button>
           <p id="library-subtitle-status" role="status"></p>
           <ul id="library-subtitle-results"></ul>
+        </form>
+      </details>
+      <details class="panel auxiliary subtitle-search">
+        <summary>Search bookmarks</summary>
+        <form id="library-bookmark-search">
+          <label>Bookmark label<input name="query" type="search" maxlength="120"></label>
+          <button type="submit">Find bookmarks</button>
+          <p id="library-bookmark-status" role="status"></p>
+          <ul id="library-bookmark-results"></ul>
         </form>
       </details>
       <section id="library-player" class="panel auxiliary" aria-labelledby="library-player-title" hidden>
@@ -144,11 +155,25 @@
         </div>
         <p id="library-player-status" role="status"></p>
         <video id="library-player-media" controls playsinline preload="metadata" crossorigin="anonymous" hidden></video>
+        <div id="library-player-timeline" hidden>
+          <label for="library-player-seek">Preview timeline</label>
+          <input id="library-player-seek" type="range" min="0" max="0" step="0.1" value="0">
+          <div id="library-player-hover" hidden><img alt="" width="192" crossorigin="anonymous" hidden><output></output></div>
+        </div>
         <div id="library-player-navigation" class="actions" hidden>
           <button id="previous-library-file" type="button">Previous</button>
           <button id="next-library-file" type="button">Next</button>
           <label><input type="checkbox" id="autoplay-library-files"> Play next automatically</label>
         </div>
+        <details id="library-player-bookmarks" class="player-index" hidden>
+          <summary>Bookmarks</summary>
+          <form id="library-player-bookmark-form">
+            <label>Add bookmark<input name="label" maxlength="120" placeholder="Label or current time"></label>
+            <button type="submit">Save at current time</button>
+          </form>
+          <p id="library-player-bookmark-status" role="status"></p>
+          <div id="library-player-bookmark-list"></div>
+        </details>
         <details id="library-player-chapters" class="player-index" hidden>
           <summary>Chapters</summary>
           <div id="library-player-chapter-list"></div>
