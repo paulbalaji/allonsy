@@ -30,8 +30,7 @@ jobs:
       - name: Validate shell syntax
         run: |
           bash -n install.sh
-          bash -n desktop/package-macos.sh
-          bash -n desktop/sign-macos.sh
+          for script in desktop/*.sh; do bash -n "$script"; done
       - name: Set up Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
@@ -55,6 +54,10 @@ jobs:
           python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy.app/Contents/MacOS/allonsy-engine
           python3 tests/player.py zig-out/Allonsy.app/Contents/MacOS/allonsy-engine zig-out/Allonsy.app/Contents/MacOS/Allonsy
           python3 tests/transfer.py zig-out/Allonsy.app/Contents/MacOS/allonsy-engine
+      - name: Bundle macOS download tools
+        if: runner.os == 'macOS'
+        timeout-minutes: 45
+        run: bash desktop/build.sh --bundle-tools
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |
@@ -111,12 +114,27 @@ jobs:
       - name: Package macOS disk image
         if: runner.os == 'macOS'
         run: bash desktop/package-macos.sh zig-out/Allonsy.app "zig-out/${{ steps.package.outputs.name }}.dmg"
+      - name: Test packaged macOS download and playback
+        if: runner.os == 'macOS'
+        timeout-minutes: 4
+        run: python3 tests/macos_bundle.py "zig-out/${{ steps.package.outputs.name }}.dmg"
       - name: Upload macOS disk image
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.package.outputs.name }}-disk-image
           path: zig-out/${{ steps.package.outputs.name }}.dmg
+          if-no-files-found: error
+          compression-level: 0
+      - name: Archive macOS FFmpeg corresponding source
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: tar -czf zig-out/allonsy-macos-ffmpeg-source.tar.gz -C zig-out/macos-ffmpeg-source .
+      - name: Upload macOS FFmpeg corresponding source
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: allonsy-macos-ffmpeg-source
+          path: zig-out/allonsy-macos-ffmpeg-source.tar.gz
           if-no-files-found: error
           compression-level: 0
 
@@ -305,8 +323,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [allonsy-macos-arm64, allonsy-macos-x86_64]
-    runs-on: macos-15
+        include:
+          - package: allonsy-macos-arm64
+            os: macos-15
+          - package: allonsy-macos-x86_64
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
     environment: macos-signing
     permissions:
       contents: read
@@ -322,7 +344,7 @@ jobs:
           name: ${{ matrix.package }}
           path: candidate
       - name: Sign, notarize, and verify
-        timeout-minutes: 30
+        timeout-minutes: 50
         env:
           PACKAGE: ${{ matrix.package }}
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
@@ -331,12 +353,19 @@ jobs:
           MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
           MACOS_NOTARY_KEY_ID: ${{ vars.MACOS_NOTARY_KEY_ID }}
           MACOS_NOTARY_ISSUER: ${{ vars.MACOS_NOTARY_ISSUER }}
-        run: bash desktop/sign-macos.sh "candidate/$PACKAGE.tar.gz" "$PACKAGE-signed.tar.gz"
+        run: bash desktop/sign-macos.sh "candidate/$PACKAGE.tar.gz" "$PACKAGE-signed.tar.gz" "$PACKAGE-signed.dmg"
+      - name: Test signed macOS download and playback
+        timeout-minutes: 4
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: python3 tests/macos_bundle.py "$PACKAGE-signed.dmg"
       - name: Upload signed macOS package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.package }}-signed
-          path: ${{ matrix.package }}-signed.tar.gz
+          path: |
+            ${{ matrix.package }}-signed.tar.gz
+            ${{ matrix.package }}-signed.dmg
           if-no-files-found: error
           compression-level: 0
 
@@ -346,4 +375,4 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run ShellCheck
-        run: shellcheck install.sh desktop/package-macos.sh desktop/sign-macos.sh
+        run: shellcheck install.sh desktop/*.sh

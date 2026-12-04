@@ -26,8 +26,8 @@ def expect_status(url, expected, **request):
         return response.headers, response.read()
 
 
-def exercise_player(engine, directory, host):
-    env = dict(os.environ, HOME=str(directory), XDG_STATE_HOME=str(directory))
+def exercise_player(engine, directory, host, *, base_env=None, helpers=None):
+    env = dict(os.environ if base_env is None else base_env, HOME=str(directory), XDG_STATE_HOME=str(directory))
     if os.name == "nt":
         env["LOCALAPPDATA"] = str(directory)
         preview_root = directory / "Temp"
@@ -132,7 +132,7 @@ def exercise_player(engine, directory, host):
         )
         print("Native desktop playback, seeking, and cleanup passed")
 
-    ffmpeg = shutil.which("ffmpeg", path=env["PATH"])
+    ffmpeg = str(helpers / "ffmpeg") if helpers else shutil.which("ffmpeg", path=env["PATH"])
     if not ffmpeg:
         print("Player smoke passed (WAV and range support, FFmpeg missing)")
         return
@@ -143,10 +143,10 @@ def exercise_player(engine, directory, host):
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
         "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=12:duration=1",
         "-i", str(subtitle), "-c:v", "libx264", "-c:s", "srt", "-metadata:s:s:0", "language=eng", str(video),
-    ], check=True, timeout=15)
+    ], check=True, timeout=15, env=env)
     original = video.read_bytes()
     id = import_file(video)
-    has_ffprobe = shutil.which("ffprobe", path=env["PATH"])
+    has_ffprobe = helpers is not None or shutil.which("ffprobe", path=env["PATH"])
     if has_ffprobe:
         matches = bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="eng", media_ids=[id])
         assert matches["ok"], matches
@@ -193,7 +193,7 @@ def exercise_player(engine, directory, host):
             ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
             "-i", str(video), "-i", str(subtitle), "-map", "0:v:0", "-map", "1:0",
             "-c:v", "copy", "-c:s", "srt", "-metadata:s:s:0", "language=eng", str(refreshed),
-        ], check=True, timeout=15)
+        ], check=True, timeout=15, env=env)
         refreshed.replace(video)
         assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="eng", media_ids=[id])["data"]["hits"] == []
         assert bridge("library_search_subtitles", source="Replacement caption", embedded=True, language="eng", media_ids=[id])["data"] == matches["data"]

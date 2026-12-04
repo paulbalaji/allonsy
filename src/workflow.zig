@@ -58,6 +58,7 @@ pub const App = struct {
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
     store: state.Store,
+    bundled: ?download.BundledTools = null,
     live_output: bool = true,
 
     pub fn init(allocator: Allocator, env: *const std.process.EnvMap, home: []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !App {
@@ -69,6 +70,28 @@ pub const App = struct {
             .stderr = stderr,
             .store = try state.Store.open(allocator, env, home),
         };
+    }
+
+    pub fn findPrograms(self: App) !download.Programs {
+        if (builtin.os.tag == .macos) {
+            if (self.bundled) |bundle| {
+                const yt_dlp = if (bundle.yt_dlp_version) |version|
+                    @import("ytdlp_update.zig").activePath(self.allocator, self.store, version)
+                else
+                    null;
+                return .{
+                    .yt_dlp = yt_dlp orelse try bundle.find(self.allocator, "yt-dlp", self.stderr),
+                    .ffmpeg = try bundle.find(self.allocator, "ffmpeg", self.stderr),
+                    .deno = try bundle.find(self.allocator, "deno", self.stderr),
+                };
+            }
+        }
+        return download.findPrograms(self.allocator, self.env, self.home, self.stderr);
+    }
+
+    pub fn findFfmpeg(self: App, allocator: Allocator, stderr: *std.Io.Writer) ![]const u8 {
+        if (self.bundled) |bundle| return bundle.find(allocator, "ffmpeg", stderr);
+        return download.findFfmpeg(allocator, self.env, stderr);
     }
 
     pub fn downloadNow(self: App, request: cli.DownloadRequest) !u8 {
@@ -288,7 +311,7 @@ pub const App = struct {
         const ids = try self.pendingJobs(requested);
         if (ids.len == 0) return 0;
 
-        const tools = programs orelse try download.findPrograms(self.allocator, self.env, self.home, self.stderr);
+        const tools = programs orelse try self.findPrograms();
         worker_signal.store(0, .monotonic);
         const signals = try WorkerSignals.install();
         defer signals.restore();
@@ -603,7 +626,7 @@ pub const App = struct {
         if (!entry.enabled) return self.report("Enable checks for subscription '{s}' first", .{name});
         const sources = try self.allocator.dupe([]const u8, &.{entry.source});
         const options = try self.jobOptions(data, entry.profile, sources, .{ .playlist = true });
-        const programs = try download.findPrograms(self.allocator, self.env, self.home, self.stderr);
+        const programs = try self.findPrograms();
         const id = try self.addJob(&data, sources, options);
         try self.store.save(data);
         return .{ .id = id, .programs = programs };
@@ -768,9 +791,9 @@ pub const App = struct {
                     error.FileNotFound => {},
                     else => return err,
                 }
-                const ffmpeg = try download.findFfmpeg(self.allocator, self.env, self.stderr);
+                const ffmpeg = try self.findFfmpeg(self.allocator, self.stderr);
                 if (std.ascii.eqlIgnoreCase(fs.path.extension(output), ".mp4")) {
-                    return download.convertMp4(self.allocator, self.env, ffmpeg, item.path, output) catch |err| switch (err) {
+                    return download.convertMp4(self.allocator, self.env, self.bundled, ffmpeg, item.path, output) catch |err| switch (err) {
                         error.PathAlreadyExists => self.report("Choose a new output filename. The selected file already exists.", .{}),
                         error.ConversionOutputMissing => self.report("FFmpeg did not produce a converted file.", .{}),
                         error.ConversionPublishFailed => self.report("Could not safely save the converted file to the selected folder.", .{}),
@@ -817,7 +840,7 @@ pub const App = struct {
         const files = if (limited) filtered.items else catalog.media;
         const tag = try subtitleLanguage(language);
         const sidecars = try media_library.searchSubtitles(self.allocator, files, query, tag);
-        return media_library.searchEmbedded(self.allocator, self.env, self.stderr, self.store, files, sidecars, query, tag);
+        return media_library.searchEmbedded(self.allocator, self.env, self.bundled, self.stderr, self.store, files, sidecars, query, tag);
     }
 
     pub fn playbackDetails(self: App, id: u64) !playback.Entry {
@@ -896,7 +919,7 @@ pub const App = struct {
         if (!fs.path.isAbsolute(item.path)) return error.MediaProbeFailed;
         const file = paths.openRegularFile(item.path) catch return error.MediaProbeFailed;
         defer file.close();
-        const json = download.probeMedia(self.allocator, self.env, self.stderr, item.path, download.media_probe_timeout) catch return error.MediaProbeFailed;
+        const json = download.probeMedia(self.allocator, self.env, self.bundled, self.stderr, item.path, download.media_probe_timeout) catch return error.MediaProbeFailed;
         defer self.allocator.free(json);
         return std.json.parseFromSliceLeaky(std.json.Value, self.allocator, json, .{ .allocate = .alloc_always }) catch return error.MediaProbeFailed;
     }

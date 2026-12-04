@@ -82,6 +82,8 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 #download-setup { margin-bottom: 16px; border-left: 3px solid var(--mint); }
 #download-setup-help { margin-top: 8px; color: var(--muted); }
 #download-setup-error { margin-top: 8px; color: var(--danger); }
+#download-engine[open] .actions { margin-top: 12px; }
+#download-engine-status:not(:empty) { margin-top: 8px; overflow-wrap: anywhere; }
 .backup-playback { display: inline-flex; align-items: center; gap: 6px; }
 .backup-roots { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-top: 10px; }
 .empty { padding: 26px 17px; color: var(--muted); }

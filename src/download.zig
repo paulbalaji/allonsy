@@ -10,6 +10,19 @@ pub const Programs = struct {
     deno: []const u8,
 };
 
+pub const BundledTools = struct {
+    directory: []const u8,
+    yt_dlp_version: ?[]const u8,
+
+    pub fn find(self: BundledTools, allocator: Allocator, name: []const u8, stderr: *std.Io.Writer) ![]const u8 {
+        const path = try std.fs.path.join(allocator, &.{ self.directory, name });
+        if (isExecutable(path)) return path;
+        allocator.free(path);
+        try stderr.print("Allonsy's bundled {s} is missing. Reinstall Allonsy from the disk image.\n", .{name});
+        return error.MissingBundledProgram;
+    }
+};
+
 pub const Options = struct {
     output_dir: ?[]const u8 = null,
     format: ?[]const u8 = null,
@@ -400,8 +413,8 @@ pub fn inspect(allocator: Allocator, env: *const std.process.EnvMap, programs: P
 
 pub const media_probe_timeout = 15 * std.time.ns_per_s;
 
-pub fn probeMedia(allocator: Allocator, env: *const std.process.EnvMap, stderr: *std.Io.Writer, path: []const u8, timeout: u64) ![]u8 {
-    const ffprobe = try findFfprobe(allocator, env, stderr);
+pub fn probeMedia(allocator: Allocator, env: *const std.process.EnvMap, bundled: ?BundledTools, stderr: *std.Io.Writer, path: []const u8, timeout: u64) ![]u8 {
+    const ffprobe = if (bundled) |tools| try tools.find(allocator, "ffprobe", stderr) else try findFfprobe(allocator, env, stderr);
     return collectMedia(allocator, env, &.{
         ffprobe,                                                                                                                                                                                                                         "-v",   "error",             "-max_alloc",        "134217728",
         "-protocol_whitelist",                                                                                                                                                                                                           "file", "-format_whitelist", local_media_formats, "-show_entries",
@@ -523,7 +536,7 @@ test "an advertised GPU can fail detection without blocking software conversion"
     try std.testing.expectEqualStrings(if (builtin.os.tag == .macos) videotoolbox.name else nvenc.name, selected.name);
 }
 
-pub fn convertMp4(parent_allocator: Allocator, env: *const std.process.EnvMap, ffmpeg: []const u8, source: []const u8, destination: []const u8) !u8 {
+pub fn convertMp4(parent_allocator: Allocator, env: *const std.process.EnvMap, bundled: ?BundledTools, ffmpeg: []const u8, source: []const u8, destination: []const u8) !u8 {
     var arena = std.heap.ArenaAllocator.init(parent_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -535,7 +548,7 @@ pub fn convertMp4(parent_allocator: Allocator, env: *const std.process.EnvMap, f
     defer std.fs.deleteTreeAbsolute(folder) catch {};
     const temporary = try std.fs.path.join(allocator, &.{ folder, std.fs.path.basename(destination) });
 
-    if (!(tryHardwareConversion(allocator, env, ffmpeg, source, temporary) catch false)) {
+    if (!(tryHardwareConversion(allocator, env, bundled, ffmpeg, source, temporary) catch false)) {
         // FFmpeg can leave a partial file before reporting a hardware failure.
         std.fs.deleteFileAbsolute(temporary) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -556,10 +569,10 @@ pub fn convertMp4(parent_allocator: Allocator, env: *const std.process.EnvMap, f
     return 0;
 }
 
-fn tryHardwareConversion(allocator: Allocator, env: *const std.process.EnvMap, ffmpeg: []const u8, source: []const u8, temporary: []const u8) !bool {
+fn tryHardwareConversion(allocator: Allocator, env: *const std.process.EnvMap, bundled: ?BundledTools, ffmpeg: []const u8, source: []const u8, temporary: []const u8) !bool {
     const encoder = detectH264Encoder(allocator, env, ffmpeg) orelse return false;
     var diagnostics: std.Io.Writer.Discarding = .init(&.{});
-    const ffprobe = findFfprobe(allocator, env, &diagnostics.writer) catch return false;
+    const ffprobe = (if (bundled) |tools| tools.find(allocator, "ffprobe", &diagnostics.writer) else findFfprobe(allocator, env, &diagnostics.writer)) catch return false;
     const formats = collectMedia(allocator, env, &.{
         ffprobe, "-v",      "error", "-protocol_whitelist", "file", "-select_streams", "V", "-show_entries", "stream=pix_fmt",
         "-of",   "csv=p=0", "-i",    source,
@@ -764,14 +777,14 @@ test "a failed MP4 conversion leaves the filename available for retry" {
     try env.put("PATH", directory);
     try env.put("HOME", directory);
 
-    try std.testing.expectEqual(@as(u8, 18), try convertMp4(allocator, &env, executable, "input.mkv", output));
+    try std.testing.expectEqual(@as(u8, 18), try convertMp4(allocator, &env, null, executable, "input.mkv", output));
     try std.testing.expectEqualStrings("Attempted", try fixture.dir.readFileAlloc(allocator, "hardware-attempted", 64));
     try std.testing.expectError(error.FileNotFound, fixture.dir.statFile("output.mp4"));
     try env.put("LANG", "C");
-    try std.testing.expectEqual(@as(u8, 0), try convertMp4(allocator, &env, executable, "input.mkv", output));
+    try std.testing.expectEqual(@as(u8, 0), try convertMp4(allocator, &env, null, executable, "input.mkv", output));
     try std.testing.expectEqualStrings("Encoded", try fixture.dir.readFileAlloc(allocator, "output.mp4", 64));
     try fixture.dir.writeFile(.{ .sub_path = "output.mp4", .data = "Existing output" });
-    try std.testing.expectError(error.PathAlreadyExists, convertMp4(allocator, &env, executable, "input.mkv", output));
+    try std.testing.expectError(error.PathAlreadyExists, convertMp4(allocator, &env, null, executable, "input.mkv", output));
     try std.testing.expectEqualStrings("Existing output", try fixture.dir.readFileAlloc(allocator, "output.mp4", 64));
 
     var entries = fixture.dir.iterate();

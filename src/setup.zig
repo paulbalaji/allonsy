@@ -7,17 +7,37 @@ const Status = struct {
     platform: enum { macos, windows, linux },
     manager_available: bool,
     missing: []const []const u8,
+    bundled_tools: bool = false,
+    bundled_yt_dlp: ?[]const u8 = null,
 };
 
 pub fn status(app: App) !Status {
     var discard: std.Io.Writer.Discarding = .init(&.{});
+    var missing: std.ArrayList([]const u8) = .empty;
+    if (app.bundled) |bundle| {
+        for ([_][]const u8{ "yt-dlp", "ffmpeg", "ffprobe", "deno" }) |name| {
+            _ = bundle.find(app.allocator, name, &discard.writer) catch |err| switch (err) {
+                error.MissingBundledProgram => {
+                    try missing.append(app.allocator, name);
+                    continue;
+                },
+                else => return err,
+            };
+        }
+        return .{
+            .platform = .macos,
+            .manager_available = false,
+            .missing = missing.items,
+            .bundled_tools = true,
+            .bundled_yt_dlp = bundle.yt_dlp_version,
+        };
+    }
     const tools = .{
         .{ "yt-dlp", download.findYtDlp(app.allocator, app.env, app.home, &discard.writer) },
         .{ "FFmpeg", download.findFfmpeg(app.allocator, app.env, &discard.writer) },
         .{ "ffprobe", download.findFfprobe(app.allocator, app.env, &discard.writer) },
         .{ "Deno", download.findDeno(app.allocator, app.env, &discard.writer) },
     };
-    var missing: std.ArrayList([]const u8) = .empty;
     inline for (tools) |tool| {
         if (tool[1]) |_| {} else |err| switch (err) {
             error.MissingProgram => try missing.append(app.allocator, tool[0]),
@@ -190,6 +210,7 @@ fn installPackage(app: App, env: *const std.process.EnvMap, manager: []const u8,
 }
 
 pub fn install(app: App) !Status {
+    if (app.bundled != null) return error.BundledSetupUnavailable;
     const manager = try download.findPackageManager(app.allocator, app.env) orelse return error.SetupManagerUnavailable;
     const lock = app.store.directory.createFile("setup.lock", .{
         .truncate = false,

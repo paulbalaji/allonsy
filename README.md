@@ -18,14 +18,19 @@ also has portable desktop and CLI archives and SHA-256 checksums.
 | --- | --- | --- |
 | macOS Apple Silicon | [Disk image](https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-macos-arm64.dmg) | Open the disk image and drag Allonsy into Applications |
 | macOS Intel | [Disk image](https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-macos-x86_64.dmg) | Open the disk image and drag Allonsy into Applications |
-| Windows x64 | [Installer](https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-windows-x86_64-setup.exe) | Run Setup, then open Allonsy from Start. Setup installs WebView2 when needed |
-| Linux x86-64 | [Archive](https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-linux-x86_64.tar.gz) | Extract the archive, install WebKitGTK 4.1 (2.40 or later), then open `Allonsy/Allonsy` |
+| Windows x64 | [Installer](https://github.com/paulbalaji/allonsy/releases/download/v3.4.0/allonsy-windows-x86_64-setup.exe) | Run Setup, then open Allonsy from Start. Setup installs WebView2 when needed |
+| Linux x86-64 | [Archive](https://github.com/paulbalaji/allonsy/releases/download/v3.4.0/allonsy-linux-x86_64.tar.gz) | Extract the archive, install WebKitGTK 4.1 (2.40 or later), then open `Allonsy/Allonsy` |
 
-If **Set up download tools** appears, select **Install download tools**. On macOS
-this uses [Homebrew](https://docs.brew.sh/Installation), which offers a graphical
-installer for Apple Silicon. On Windows it uses [WinGet](https://learn.microsoft.com/windows/package-manager/winget/).
-On Linux, install yt-dlp, FFmpeg (with ffprobe), and Deno through your package
-manager or from their publishers, then select **Check again**.
+Allonsy 3.5 for macOS 11 or later includes yt-dlp, FFmpeg, ffprobe, and Deno.
+Open the app and paste a URL to get started. To pick up extractor fixes between
+Allonsy releases, open **Download engine** in **Downloads** and select **Check
+for yt-dlp update**. If an update fails, Allonsy continues using the previous
+engine. **Use bundled yt-dlp** restores the copy included in the app.
+
+On Windows, **Install download tools** uses [WinGet](https://learn.microsoft.com/windows/package-manager/winget/).
+On Linux, install yt-dlp, FFmpeg with ffprobe, and Deno through your package
+manager or from their publishers, then select **Check again** in Allonsy.
+[Windows and Linux releases and checksums](https://github.com/paulbalaji/allonsy/releases/tag/v3.4.0)
 
 The public macOS builds lack Developer ID signing and notarization. Windows
 builds lack Authenticode signing. Your system may prompt for approval before
@@ -63,16 +68,20 @@ or another MKV player to open the files.
 
 ### Build the macOS desktop app
 
-Run the installer above for the download tools. Extract Zig 0.15.2 and put
+Extract Zig 0.15.2 and put
 the directory containing `zig` on `PATH`. Install the Xcode Command Line Tools
 with `xcode-select --install` if needed. [Zig for Apple Silicon](https://ziglang.org/download/0.15.2/zig-aarch64-macos-0.15.2.tar.xz) · [Zig for Intel](https://ziglang.org/download/0.15.2/zig-x86_64-macos-0.15.2.tar.xz)
 
 From the Allonsy checkout on macOS, build and open the app.
 
 ```shell
-bash desktop/build.sh
+bash desktop/build.sh --bundle-tools
 open zig-out/Allonsy.app
 ```
+
+The bundled build downloads pinned tools and compiles FFmpeg from pinned source.
+For a quicker development build using tools from your environment, run the CLI
+installer above and use `bash desktop/build.sh`.
 
 ## Desktop workflow
 

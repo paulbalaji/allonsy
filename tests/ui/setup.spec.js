@@ -1,5 +1,30 @@
 import { test, expect } from "./desktop.fixture.js";
 
+test("packaged macOS uses bundled tools and updates only when asked", async ({ page, desktop }) => {
+  let updated = false;
+  desktop.handlers.set("setup_status", () => ({ platform: "macos", manager_available: false, missing: [], bundled_tools: true, bundled_yt_dlp: "2026.11.23" }));
+  desktop.handlers.set("ytdlp_update", () => {
+    if (!updated) {
+      updated = true;
+      throw new Error("Allonsy could not verify the yt-dlp update.");
+    }
+    return { status: "updated", version: "2026.12.01" };
+  });
+  desktop.handlers.set("ytdlp_reset", () => ({ version: "2026.11.23" }));
+  await page.reload();
+  await expect(page.getByRole("region", { name: "Set up download tools" })).toBeHidden();
+  await page.getByText("Download engine", { exact: true }).click();
+  const status = page.locator("#download-engine-status");
+  const update = page.getByRole("button", { name: "Check for yt-dlp update" });
+  expect(desktop.calls.some(call => call.op === "ytdlp_update")).toBe(false);
+  await update.click();
+  await expect(status).toHaveText("Allonsy could not verify the yt-dlp update.");
+  await update.click();
+  await expect(status).toHaveText("Updated to yt-dlp 2026.12.01.");
+  await page.getByRole("button", { name: "Use bundled yt-dlp" }).click();
+  await expect(status).toHaveText("Using bundled yt-dlp 2026.11.23.");
+});
+
 test("download setup checks tools and installs after an explicit click", async ({ page, desktop }) => {
   desktop.handlers.set("setup_status", () => ({ platform: "macos", manager_available: true, missing: ["FFmpeg", "ffprobe"] }));
   desktop.handlers.set("setup_install", () => ({ platform: "macos", manager_available: true, missing: [] }));

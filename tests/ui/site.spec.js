@@ -25,13 +25,13 @@ for (const { platform, preferred, width, mobile } of [
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
     if (preferred) await expect(page.locator(".download-platform.preferred")).toHaveAttribute("data-platform", preferred);
     else await expect(page.locator(".download-platform.preferred")).toHaveCount(0);
-    for (const [name, asset] of [
-      ["macOS Apple Silicon", "allonsy-macos-arm64.dmg"],
-      ["macOS Intel", "allonsy-macos-x86_64.dmg"],
-      ["Windows x64", "allonsy-windows-x86_64-setup.exe"],
-      ["Linux x86-64", "allonsy-linux-x86_64.tar.gz"],
+    for (const [name, assetPath] of [
+      ["macOS Apple Silicon", "latest/download/allonsy-macos-arm64.dmg"],
+      ["macOS Intel", "latest/download/allonsy-macos-x86_64.dmg"],
+      ["Windows x64", "download/v3.4.0/allonsy-windows-x86_64-setup.exe"],
+      ["Linux x86-64", "download/v3.4.0/allonsy-linux-x86_64.tar.gz"],
     ]) {
-      await expect(page.getByRole("link", { name: `Download for ${name}` })).toHaveAttribute("href", `https://github.com/paulbalaji/allonsy/releases/latest/download/${asset}`);
+      await expect(page.getByRole("link", { name: `Download for ${name}` })).toHaveAttribute("href", `https://github.com/paulbalaji/allonsy/releases/${assetPath}`);
     }
     await expect.poll(() => page.locator(".hero-shot img").evaluate(image => image.naturalWidth)).toBe(2180);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
