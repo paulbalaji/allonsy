@@ -44,7 +44,7 @@ test("reconciliation is only available for enabled subscriptions", async ({ page
 });
 
 test("searches subtitle phrases and lists matching files at the caption time", async ({ page, desktop }) => {
-  desktop.state.media.push({ id: 12, path: "/fixture/Movies/Field recording.mkv" });
+  desktop.state.media.push({ id: 12, path: "/fixture/Movies/Field recording.mkv", tags: ["été"] });
   desktop.handlers.set("library_search_subtitles", ({ embedded }) => {
     const hits = [{ id: 12, track: "Field recording.en.vtt", seconds: 2.5 }];
     return embedded ? { hits, complete: false } : hits;
@@ -58,11 +58,12 @@ test("searches subtitle phrases and lists matching files at the caption time", a
   await expect(page.getByRole("button", { name: "Field recording.mkv · 2.5s" })).toBeVisible();
   await expect(page.getByText("Field recording.en.vtt")).toBeVisible();
   expect(desktop.calls).toContainEqual({ op: "library_search_subtitles", source: "coastal survey" });
+  await page.getByLabel("Search library", { exact: true }).fill("ÉTÉ");
   await page.getByLabel("Subtitle language", { exact: true }).fill("en");
   await page.getByLabel("Include embedded text subtitles").check();
   await page.getByRole("button", { name: "Find captions" }).click();
   await expect.poll(() => desktop.calls).toContainEqual({
-    op: "library_search_subtitles", source: "coastal survey", language: "en", embedded: true,
+    op: "library_search_subtitles", source: "coastal survey", language: "en", embedded: true, media_ids: [12],
   });
   await expect(page.getByText(/1 match before the scan timed out/)).toBeVisible();
 });

@@ -688,7 +688,7 @@ pub const App = struct {
             .metrics => try writeJson(self.stdout, try self.libraryMetrics()),
             .metadata => |id| try writeJson(self.stdout, try self.libraryMetadata(id)),
             .search_subtitles => |query| try writeJson(self.stdout, try self.searchSubtitles(query, "")),
-            .search_embedded_subtitles => |request| try writeJson(self.stdout, try self.searchEmbeddedSubtitles(request.query, request.language, request.file_query)),
+            .search_embedded_subtitles => |request| try writeJson(self.stdout, try self.searchEmbeddedSubtitles(request.query, request.language, request.file_query, null)),
             .bookmarks => |query| try writeJson(self.stdout, try self.searchBookmarks(query orelse "")),
             .list => |query| {
                 const guard = try self.store.lock();
@@ -791,15 +791,22 @@ pub const App = struct {
         return media_library.searchSubtitles(self.allocator, catalog.media, query, try subtitleLanguage(language));
     }
 
-    pub fn searchEmbeddedSubtitles(self: App, query: []const u8, language: []const u8, filter: []const u8) !media_library.SubtitleSearch {
+    pub fn searchEmbeddedSubtitles(self: App, query: []const u8, language: []const u8, filter: []const u8, media_ids: ?[]const u64) !media_library.SubtitleSearch {
         const catalog = try self.libraryDocument();
+        var selected: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer selected.deinit(self.allocator);
+        if (media_ids) |ids| {
+            for (ids) |id| try selected.put(self.allocator, id, {});
+        }
         var filtered: std.ArrayList(state.Media) = .empty;
-        if (filter.len != 0) {
+        const limited = filter.len != 0 or media_ids != null;
+        if (limited) {
             for (catalog.media) |item| {
-                if (matchesMedia(item, filter)) try filtered.append(self.allocator, item);
+                if (media_ids != null and !selected.contains(item.id)) continue;
+                if (filter.len == 0 or matchesMedia(item, filter)) try filtered.append(self.allocator, item);
             }
         }
-        const files = if (filter.len == 0) catalog.media else filtered.items;
+        const files = if (limited) filtered.items else catalog.media;
         const tag = try subtitleLanguage(language);
         const sidecars = try media_library.searchSubtitles(self.allocator, files, query, tag);
         return media_library.searchEmbedded(self.allocator, self.env, self.stderr, files, sidecars, query, tag);

@@ -144,11 +144,11 @@ def exercise_player(engine, directory, host):
     original = video.read_bytes()
     id = import_file(video)
     if shutil.which("ffprobe", path=env["PATH"]):
-        matches = bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="eng")
+        matches = bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="eng", media_ids=[id])
         assert matches["ok"], matches
         assert matches["data"] == {"complete": True, "hits": [{"id": id, "track": "Embedded · eng", "seconds": 0}]}
         assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="fra")["data"]["hits"] == []
-        assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, filter="missing")["data"]["hits"] == []
+        assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, media_ids=[])["data"]["hits"] == []
     for target, force in (("mp4", False), ("mp4", True), ("webm", True)):
         endpoint = open_player(id, target, force)
         try:

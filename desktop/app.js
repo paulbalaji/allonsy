@@ -442,7 +442,12 @@ async function searchLibrarySubtitles(event) {
   if (language) search.language = language;
   if (embedded) {
     search.embedded = true;
-    if (filter) search.filter = filter;
+    if (filter) search.media_ids = playableFiles.map(file => file.id);
+    if (JSON.stringify(search).length > 64_000) {
+      results.replaceChildren();
+      status.textContent = "Narrow the library search to scan fewer files.";
+      return;
+    }
   }
   submit.disabled = true;
   status.textContent = embedded ? "Searching files and embedded subtitle tracks…" : "Searching subtitle files…";
@@ -779,7 +784,7 @@ async function checkPreview(session) {
         if (start > 0 && start < mediaPlayer.duration) seekPreview(start);
         playerBookmarks.hidden = false;
         if (saved.unavailable) {
-          $("#library-player-bookmark-status").textContent = "Saved playback could not be read.";
+          playerStatus.textContent = "Saved playback position and bookmarks could not be read.";
         }
         renderPlayerBookmarks(session);
         seekControl.max = mediaPlayer.duration;

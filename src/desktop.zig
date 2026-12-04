@@ -57,7 +57,7 @@ const Request = struct {
     position_ms: ?u64 = null,
     language: []const u8 = "",
     embedded: bool = false,
-    filter: []const u8 = "",
+    media_ids: ?[]const u64 = null,
     source: ?[]const u8 = null,
     output: ?[]const u8 = null,
     tags: []const u8 = "",
@@ -164,7 +164,7 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
         .library_search_subtitles => {
             const query = request.source orelse "";
             if (request.embedded) {
-                try respond(output, try app.searchEmbeddedSubtitles(query, request.language, request.filter));
+                try respond(output, try app.searchEmbeddedSubtitles(query, request.language, "", request.media_ids));
             } else try respond(output, try app.searchSubtitles(query, request.language));
         },
         .library_search_bookmarks => try respond(output, try app.searchBookmarks(request.source orelse "")),

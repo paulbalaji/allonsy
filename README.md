@@ -97,8 +97,8 @@ The screenshots use sample data.
 5. **Search subtitles** opens matching cues from nearby VTT and SRT files.
    Use a language code such as `en-GB` or `eng` to narrow the search. Enable
    **Include embedded text subtitles** to scan tracks with FFmpeg and ffprobe.
-   Embedded scans return partial results if they reach the 30-second budget.
-   Use the library search field to narrow which files they scan.
+   Embedded track probing has a 30-second budget and can return partial results.
+   Use the library search field to narrow which files it scans.
 
 **Profiles** save format, destination, and sign-in settings. Use a hostname or
 an HTTP(S) URL with `*` in its path to apply settings automatically. **Subscriptions**
