@@ -4,6 +4,7 @@ const cli = @import("cli.zig");
 const download = @import("download.zig");
 const media_library = @import("library.zig");
 const paths = @import("paths.zig");
+const playback = @import("playback.zig");
 const state = @import("state.zig");
 const windows = @import("windows.zig");
 
@@ -686,7 +687,9 @@ pub const App = struct {
             .export_json => try writeJson(self.stdout, try self.libraryDocument()),
             .metrics => try writeJson(self.stdout, try self.libraryMetrics()),
             .metadata => |id| try writeJson(self.stdout, try self.libraryMetadata(id)),
-            .search_subtitles => |query| try writeJson(self.stdout, try self.searchSubtitles(query)),
+            .search_subtitles => |query| try writeJson(self.stdout, try self.searchSubtitles(query, "")),
+            .search_embedded_subtitles => |request| try writeJson(self.stdout, try self.searchEmbeddedSubtitles(request.query, request.language, request.file_query, null)),
+            .bookmarks => |query| try writeJson(self.stdout, try self.searchBookmarks(query orelse "")),
             .list => |query| {
                 const guard = try self.store.lock();
                 defer guard.close();
@@ -777,9 +780,107 @@ pub const App = struct {
         return media_library.measure(self.allocator, catalog.media);
     }
 
-    pub fn searchSubtitles(self: App, query: []const u8) ![]media_library.SubtitleHit {
+    fn subtitleLanguage(language: []const u8) ![]const u8 {
+        const tag = std.mem.trim(u8, language, " \t\r\n");
+        if (tag.len > 35) return error.InvalidSubtitleLanguage;
+        return if (eq(u8, tag, "*")) "" else tag;
+    }
+
+    pub fn searchSubtitles(self: App, query: []const u8, language: []const u8) ![]media_library.SubtitleHit {
         const catalog = try self.libraryDocument();
-        return media_library.searchSubtitles(self.allocator, catalog.media, query);
+        return media_library.searchSubtitles(self.allocator, catalog.media, query, try subtitleLanguage(language));
+    }
+
+    pub fn searchEmbeddedSubtitles(self: App, query: []const u8, language: []const u8, filter: []const u8, media_ids: ?[]const u64) !media_library.SubtitleSearch {
+        const catalog = try self.libraryDocument();
+        var selected: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer selected.deinit(self.allocator);
+        if (media_ids) |ids| {
+            for (ids) |id| try selected.put(self.allocator, id, {});
+        }
+        var filtered: std.ArrayList(state.Media) = .empty;
+        const limited = filter.len != 0 or media_ids != null;
+        if (limited) {
+            for (catalog.media) |item| {
+                if (media_ids != null and !selected.contains(item.id)) continue;
+                if (filter.len == 0 or matchesMedia(item, filter)) try filtered.append(self.allocator, item);
+            }
+        }
+        const files = if (limited) filtered.items else catalog.media;
+        const tag = try subtitleLanguage(language);
+        const sidecars = try media_library.searchSubtitles(self.allocator, files, query, tag);
+        return media_library.searchEmbedded(self.allocator, self.env, self.stderr, files, sidecars, query, tag);
+    }
+
+    pub fn playbackDetails(self: App, id: u64) !playback.Entry {
+        const guard = try self.store.lock();
+        defer guard.close();
+        const data = try self.store.load(self.allocator);
+        const index = indexOfId(state.Media, data.media.items, id) orelse return error.UnknownLibraryItem;
+        const file = data.media.items[index];
+        const items = try playback.load(self.store, self.allocator);
+        return if (playback.find(items.items, file)) |entry| entry.* else .{ .id = id, .path = file.path };
+    }
+
+    pub const PlaybackChange = union(enum) {
+        position: u64,
+        bookmark: struct { position_ms: u64, label: ?[]const u8 },
+    };
+
+    pub fn changePlayback(self: App, id: u64, change: PlaybackChange) !playback.Entry {
+        const position = switch (change) {
+            .position => |value| value,
+            .bookmark => |value| value.position_ms,
+        };
+        if (position > playback.max_position_ms) return error.InvalidPlaybackPosition;
+        const guard = try self.store.lock();
+        defer guard.close();
+        const data = try self.store.load(self.allocator);
+        const index = indexOfId(state.Media, data.media.items, id) orelse return error.UnknownLibraryItem;
+        const file = data.media.items[index];
+        var items = try playback.load(self.store, self.allocator);
+        var output: playback.Entry = .{ .id = id, .path = file.path };
+        var existing: ?usize = null;
+        for (items.items, 0..) |entry, entry_index| {
+            if (entry.id != id) continue;
+            existing = entry_index;
+            if (eq(u8, entry.path, file.path)) output = entry;
+            break;
+        }
+        switch (change) {
+            .position => output.position_ms = position,
+            .bookmark => |mark| try playback.changeBookmark(self.allocator, &output, position, mark.label),
+        }
+        if (existing) |entry_index| {
+            if (output.position_ms == 0 and output.bookmarks.len == 0) {
+                _ = items.swapRemove(entry_index);
+            } else if (change == .position and items.items[entry_index].position_ms == position and
+                eq(u8, items.items[entry_index].path, file.path))
+            {
+                return output;
+            } else items.items[entry_index] = output;
+        } else if (output.position_ms != 0 or output.bookmarks.len != 0) {
+            try items.append(self.allocator, output);
+        } else return output;
+        try playback.save(self.store, items.items);
+        return output;
+    }
+
+    pub fn searchBookmarks(self: App, query: []const u8) ![]playback.Hit {
+        const guard = try self.store.lock();
+        defer guard.close();
+        const data = try self.store.load(self.allocator);
+        const items = try playback.load(self.store, self.allocator);
+        var hits: std.ArrayList(playback.Hit) = .empty;
+        for (items.items) |entry| {
+            const index = indexOfId(state.Media, data.media.items, entry.id) orelse continue;
+            if (!eq(u8, data.media.items[index].path, entry.path)) continue;
+            for (entry.bookmarks) |mark| {
+                if (std.ascii.indexOfIgnoreCase(mark.label, query) == null) continue;
+                try hits.append(self.allocator, .{ .id = entry.id, .position_ms = mark.position_ms, .label = mark.label });
+            }
+        }
+        return hits.items;
     }
 
     pub fn libraryMetadata(self: App, id: u64) !std.json.Value {
@@ -787,7 +888,7 @@ pub const App = struct {
         if (!fs.path.isAbsolute(item.path)) return error.MediaProbeFailed;
         const file = paths.openRegularFile(item.path) catch return error.MediaProbeFailed;
         defer file.close();
-        const json = download.probeMedia(self.allocator, self.env, self.stderr, item.path) catch return error.MediaProbeFailed;
+        const json = download.probeMedia(self.allocator, self.env, self.stderr, item.path, download.media_probe_timeout) catch return error.MediaProbeFailed;
         defer self.allocator.free(json);
         return std.json.parseFromSliceLeaky(std.json.Value, self.allocator, json, .{ .allocate = .alloc_always }) catch return error.MediaProbeFailed;
     }

@@ -132,6 +132,26 @@ def main():
         assert matches == json.loads(run_cli("library", "search-subtitles", "coastal survey"))
         assert matches == [{"id": files[0]["id"], "track": caption.name, "seconds": 2.5}]
         assert request("library_search_subtitles", source="hidden words")["data"] == []
+        assert request("library_search_subtitles", source="coastal survey", language="en")["data"] == matches
+        assert request("library_search_subtitles", source="coastal survey", language="fr")["data"] == []
+        media_id = files[0]["id"]
+        state_file = Path(directory) / "allonsy" / "state.json"
+        state_before_playback = state_file.read_bytes()
+        assert request("playback_details", id=media_id)["data"]["position_ms"] == 0
+        assert request("playback_position", id=media_id, position_ms=2500)["ok"]
+        assert request("playback_bookmark", id=media_id, position_ms=1250, name=" Tide notes ")["ok"]
+        assert request("playback_bookmark", id=media_id, position_ms=6000, name="Harbour")["ok"]
+        assert request("playback_position", id=99999, position_ms=2500)["ok"] is False
+        assert request("playback_bookmark", id=media_id, position_ms=1000, name="  ")["ok"] is False
+        saved = request("playback_details", id=media_id)["data"]
+        assert saved["position_ms"] == 2500
+        assert [mark["position_ms"] for mark in saved["bookmarks"]] == [1250, 6000]
+        assert json.loads(run_cli("library", "bookmarks", "TIDE")) == [
+            {"id": media_id, "position_ms": 1250, "label": "Tide notes"},
+        ]
+        assert request("playback_bookmark", id=media_id, position_ms=6000, name=None)["ok"]
+        assert len(request("playback_details", id=media_id)["data"]["bookmarks"]) == 1
+        assert state_file.read_bytes() == state_before_playback
         copy = Path(directory) / "Copy.mp4"
         copy.write_bytes(b"fixture")
         run_cli("library", "import", str(copy))
@@ -181,6 +201,9 @@ def main():
         assert request("snapshot")["data"]["subscriptions"][0]["enabled"] is True
         env["XDG_STATE_HOME"] = original
         if os.environ.get("ALLONSY_TEST_FFPROBE") == "1":
+            assert json.loads(run_cli("library", "search-embedded-subtitles", "coastal survey", "*", "résumé")) == {
+                "complete": True, "hits": matches,
+            }
             tone = Path(directory) / "Metadata fixture.wav"
             with wave.open(str(tone), "wb") as output:
                 output.setparams((1, 2, 8000, 8000, "NONE", "not compressed"))

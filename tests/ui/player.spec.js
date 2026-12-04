@@ -14,6 +14,18 @@ function wavFixture() {
   return Buffer.concat([header, samples]);
 }
 
+function serveAudio(route, audio, headers) {
+  const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range ?? "");
+  if (!range) return route.fulfill({ headers, body: audio, contentType: "audio/wav" });
+  const start = Number(range[1]);
+  const end = range[2] ? Math.min(Number(range[2]), audio.length - 1) : audio.length - 1;
+  if (start > end) return route.fulfill({ status: 416, headers: { ...headers, "Content-Range": `bytes */${audio.length}` } });
+  return route.fulfill({
+    status: 206, contentType: "audio/wav", body: audio.subarray(start, end + 1),
+    headers: { ...headers, "Accept-Ranges": "bytes", "Content-Range": `bytes ${start}-${end}/${audio.length}` },
+  });
+}
+
 test("the library player prepares, seeks, navigates, and closes its session", async ({ page, desktop }) => {
   const audio = wavFixture();
   let statusChecks = 0;
@@ -25,7 +37,7 @@ test("the library player prepares, seeks, navigates, and closes its session", as
       statusChecks += 1;
       await route.fulfill({ headers, json: { state: statusChecks === 1 ? "preparing" : "ready", subtitle: true } });
     } else if (resource === "media") {
-      await route.fulfill({ headers, body: audio, contentType: "audio/wav" });
+      await serveAudio(route, audio, headers);
     } else if (resource === "captions.vtt") {
       await route.fulfill({ headers, body: "WEBVTT\n\n00:00:00.500 --> 00:00:01.000\nSample <b>caption</b>\n", contentType: "text/vtt" });
     } else {
@@ -89,4 +101,53 @@ test("a decoder error requests one compatible preview and reports preparation fa
     .toHaveText("This file could not be prepared for playback. Open it in your system player.");
   expect(desktop.calls.filter(({ op }) => op === "player_open").map(({ transcode }) => transcode)).toEqual([false, true]);
   await expect(page.getByRole("button", { name: "Open file" })).toBeVisible();
+});
+
+test("restores progress, saves a bookmark, and opens a search hit at its time", async ({ page, desktop }) => {
+  const audio = wavFixture();
+  const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPIOLYeAAN3Ad6VEiKlAAAAAElFTkSuQmCC", "base64");
+  let position_ms = 650;
+  let bookmarks = [];
+  const file = { id: 37, path: "/fixture/Field recording.wav" };
+  await page.route(`${endpoint}**`, route => {
+    const resource = route.request().url().slice(endpoint.length);
+    const headers = { "Access-Control-Allow-Origin": "*" };
+    if (resource === "status") return route.fulfill({ headers, json: { state: "ready", subtitle: false } });
+    if (resource === "media") return serveAudio(route, audio, headers);
+    if (resource.startsWith("thumbnail/")) return route.fulfill({ headers, body: image, contentType: "image/png" });
+    return route.fulfill({ headers, status: 204 });
+  });
+  desktop.state.media.push(file);
+  desktop.handlers.set("player_open", () => ({ endpoint }));
+  desktop.handlers.set("playback_details", () => ({ position_ms, bookmarks }));
+  desktop.handlers.set("playback_position", data => { position_ms = data.position_ms; });
+  desktop.handlers.set("playback_bookmark", data => {
+    bookmarks = [{ position_ms: data.position_ms, label: data.name }];
+    return { position_ms, bookmarks };
+  });
+  desktop.handlers.set("library_search_bookmarks", () => bookmarks.map(mark => ({ id: file.id, ...mark })));
+  // Use the WAV fixture for timing and exercise the visual preview separately
+  // from the native FFmpeg image generation covered by tests/player.py.
+  await page.locator("#library-player-media").evaluate(video => Object.defineProperty(video, "videoWidth", { value: 192 }));
+  await page.getByRole("button", { name: "Library", exact: true }).click();
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  const media = page.locator("#library-player-media");
+  await expect.poll(() => media.evaluate(video => video.currentTime)).toBeGreaterThanOrEqual(0.65);
+  await media.evaluate(video => video.pause());
+  await expect.poll(() => media.evaluate(video => video.paused)).toBe(true);
+  await media.evaluate(video => { video.currentTime = 1.25; });
+  await expect.poll(() => media.evaluate(video => video.currentTime)).toBeCloseTo(1.25, 3);
+  await page.locator("#library-player-bookmarks summary").click();
+  await page.getByLabel("Add bookmark").fill("Harbour entrance");
+  await page.getByRole("button", { name: "Save at current time" }).click();
+  await expect(page.getByText("Bookmark saved.")).toBeVisible();
+  await page.getByRole("button", { name: "Close player" }).click();
+  await expect.poll(() => position_ms).toBe(1250);
+  await page.getByText("Search bookmarks", { exact: true }).click();
+  await page.getByLabel("Bookmark label").fill("harbour");
+  await page.getByRole("button", { name: "Find bookmarks" }).click();
+  await page.getByRole("button", { name: "Harbour entrance · 0:01" }).click();
+  await expect.poll(() => media.evaluate(video => video.currentTime)).toBeGreaterThanOrEqual(1.25);
+  await page.getByRole("slider", { name: "Preview timeline" }).hover();
+  await expect(page.locator("#library-player-hover img")).toBeVisible();
 });

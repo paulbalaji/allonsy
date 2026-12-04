@@ -171,8 +171,13 @@ pub const Store = struct {
             .media = state.media.items,
         };
         try document.validate();
+        try self.saveDocument(state_file, document);
+    }
+
+    /// Write an atomic document while holding the state lock.
+    pub fn saveDocument(self: Store, filename: []const u8, document: anytype) !void {
         var buffer: [4096]u8 = undefined;
-        var output = try self.directory.atomicFile(state_file, .{ .mode = 0o600, .write_buffer = &buffer });
+        var output = try self.directory.atomicFile(filename, .{ .mode = 0o600, .write_buffer = &buffer });
         defer output.deinit();
         try std.json.Stringify.value(document, .{ .whitespace = .indent_2 }, &output.file_writer.interface);
         try output.file_writer.interface.writeByte('\n');

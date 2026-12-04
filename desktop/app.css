@@ -138,10 +138,10 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 .library-toolbar select { margin: 0; }
 .library-toolbar span, .library-group { color: var(--muted); font: 12px/1.4 var(--mono); }
 .subtitle-search { margin-bottom: 14px; }
-#library-subtitle-search { margin-top: 12px; }
-#library-subtitle-results { padding-left: 20px; }
-#library-subtitle-results li + li { margin-top: 8px; }
-#library-subtitle-results .item-detail { margin-left: 8px; }
+#library-subtitle-search, #library-bookmark-search { margin-top: 12px; }
+#library-subtitle-results, #library-bookmark-results { padding-left: 20px; }
+#library-subtitle-results li + li, #library-bookmark-results li + li { margin-top: 8px; }
+#library-subtitle-results .item-detail, #library-bookmark-results .item-detail { margin-left: 8px; }
 .library-group { margin: 0; padding: 9px 15px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 #library-player { margin-bottom: 13px; }
 #library-player-title { overflow-wrap: anywhere; }
@@ -152,6 +152,15 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 #library-player-navigation { margin-top: 12px; justify-content: start; }
 #library-player-navigation label { display: flex; align-items: center; gap: 6px; margin: 0; }
 #library-player-navigation input { margin: 0; }
+#library-player-timeline { position: relative; margin-top: 10px; }
+#library-player-timeline input { display: block; padding: 0; accent-color: var(--mint); }
+#library-player-hover { position: absolute; z-index: 1; bottom: 100%; left: 50%; transform: translateX(-50%); padding: 5px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--input); text-align: center; pointer-events: none; }
+#library-player-hover img { display: block; width: 192px; height: 108px; object-fit: contain; border-radius: 3px; }
+#library-player-hover output { font: 12px var(--mono); color: var(--mint); }
+#library-player-bookmark-form { display: flex; gap: 8px; align-items: end; margin-top: 10px; }
+#library-player-bookmark-form label { flex: 1; }
+#library-player-bookmark-form button, #library-player-bookmark-list li > button + button { display: block; width: auto; }
+#library-player-bookmark-list li { display: flex; gap: 6px; }
 .player-index { margin-top: 11px; border-top: 1px solid var(--line); padding-top: 11px; }
 .player-index summary { width: fit-content; cursor: pointer; }
 .player-index p { margin-bottom: 0; color: var(--muted); }

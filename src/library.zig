@@ -1,4 +1,5 @@
 const std = @import("std");
+const download = @import("download.zig");
 const paths = @import("paths.zig");
 const state = @import("state.zig");
 
@@ -24,7 +25,12 @@ pub const SubtitleHit = struct {
     seconds: f64,
 };
 
-pub fn searchSubtitles(allocator: Allocator, items: []const state.Media, query: []const u8) ![]SubtitleHit {
+pub const SubtitleSearch = struct {
+    hits: []SubtitleHit,
+    complete: bool,
+};
+
+pub fn searchSubtitles(allocator: Allocator, items: []const state.Media, query: []const u8, language: []const u8) ![]SubtitleHit {
     const phrase = std.mem.trim(u8, query, " \t\r\n");
     if (phrase.len == 0 or phrase.len > 512) return error.InvalidSubtitleQuery;
 
@@ -52,7 +58,11 @@ pub fn searchSubtitles(allocator: Allocator, items: []const state.Media, query: 
             if (!std.ascii.eqlIgnoreCase(extension, ".vtt") and !std.ascii.eqlIgnoreCase(extension, ".srt")) continue;
             if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
             const stem = std.fs.path.stem(entry.name);
-            const ids = folder.value_ptr.get(stem) orelse folder.value_ptr.get(subtitleLanguageStem(stem) orelse continue) orelse continue;
+            const base = subtitleLanguageStem(stem);
+            const exact = folder.value_ptr.get(stem);
+            const tag = if (exact == null and base != null) stem[base.?.len + 1 ..] else "und";
+            if (!languageMatches(tag, language)) continue;
+            const ids = exact orelse folder.value_ptr.get(base orelse continue) orelse continue;
             const path = try std.fs.path.join(allocator, &.{ folder.key_ptr.*, entry.name });
             defer allocator.free(path);
             const seconds = matchingCaption(path, phrase, buffer) orelse continue;
@@ -69,6 +79,85 @@ pub fn searchSubtitles(allocator: Allocator, items: []const state.Media, query: 
         }
     }.lessThan);
     return results.toOwnedSlice(allocator);
+}
+
+fn languageMatches(tag: []const u8, requested: []const u8) bool {
+    if (requested.len == 0 or std.ascii.eqlIgnoreCase(tag, requested)) return true;
+    if (tag.len <= requested.len or tag[requested.len] != '-') return false;
+    return std.ascii.eqlIgnoreCase(tag[0..requested.len], requested);
+}
+
+pub fn searchEmbedded(
+    allocator: Allocator,
+    env: *const std.process.EnvMap,
+    diagnostics: *std.Io.Writer,
+    items: []const state.Media,
+    sidecars: []SubtitleHit,
+    query: []const u8,
+    language: []const u8,
+) !SubtitleSearch {
+    if (sidecars.len == items.len) return .{ .hits = sidecars, .complete = true };
+    const ffmpeg = try download.findFfmpeg(allocator, env, diagnostics);
+    _ = try download.findFfprobe(allocator, env, diagnostics);
+    const Track = struct {
+        index: ?u32 = null,
+        codec_type: []const u8 = "",
+        codec_name: []const u8 = "",
+        tags: struct { language: ?[]const u8 = null, LANGUAGE: ?[]const u8 = null } = .{},
+    };
+    const Probe = struct { streams: []const Track = &.{} };
+    const text_codecs = [_][]const u8{ "subrip", "ass", "ssa", "webvtt", "text", "mov_text", "ttml", "microdvd", "subviewer", "eia_608" };
+    const phrase = std.mem.trim(u8, query, " \t\r\n");
+    var hits: std.ArrayList(SubtitleHit) = .empty;
+    try hits.appendSlice(allocator, sidecars);
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen.deinit(allocator);
+    for (sidecars) |item| try seen.put(allocator, item.id, {});
+    const time_limit = 30 * std.time.ns_per_s;
+    var scan = try std.time.Timer.start();
+    var index_in_library = items.len;
+    scan_files: while (index_in_library > 0) {
+        index_in_library -= 1;
+        const item = items[index_in_library];
+        if (seen.contains(item.id) or !std.fs.path.isAbsolute(item.path)) continue;
+        if (scan.read() >= time_limit) break;
+        const file = paths.openRegularFile(item.path) catch continue;
+        file.close();
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var discarded: std.Io.Writer.Discarding = .init(&.{});
+        const probe_time = @min(time_limit -| scan.read(), download.media_probe_timeout);
+        if (probe_time == 0) break;
+        const metadata = download.probeMedia(scratch, env, &discarded.writer, item.path, probe_time) catch continue;
+        const parsed = std.json.parseFromSliceLeaky(Probe, scratch, metadata, .{ .ignore_unknown_fields = true }) catch continue;
+        for (parsed.streams) |track| {
+            const index = track.index orelse continue;
+            const tag = track.tags.language orelse track.tags.LANGUAGE orelse "und";
+            if (!std.mem.eql(u8, track.codec_type, "subtitle") or !languageMatches(tag, language)) continue;
+            for (text_codecs) |codec| {
+                if (std.mem.eql(u8, codec, track.codec_name)) break;
+            } else continue;
+            var track_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer track_arena.deinit();
+            const extract_time = @min(time_limit -| scan.read(), download.media_probe_timeout);
+            if (extract_time == 0) break :scan_files;
+            const caption = download.extractSubtitle(track_arena.allocator(), env, ffmpeg, item.path, index, extract_time) catch continue;
+            const seconds = findCaption(caption, phrase) orelse continue;
+            try hits.append(allocator, .{
+                .id = item.id,
+                .track = try std.fmt.allocPrint(allocator, "Embedded · {s}", .{tag}),
+                .seconds = seconds,
+            });
+            break;
+        }
+    }
+    std.mem.sort(SubtitleHit, hits.items, {}, struct {
+        fn lessThan(_: void, first: SubtitleHit, second: SubtitleHit) bool {
+            return first.id > second.id;
+        }
+    }.lessThan);
+    return .{ .hits = try hits.toOwnedSlice(allocator), .complete = scan.read() < time_limit };
 }
 
 pub fn subtitleLanguageStem(stem: []const u8) ?[]const u8 {
@@ -89,7 +178,10 @@ fn matchingCaption(path: []const u8, phrase: []const u8, buffer: []u8) ?f64 {
     const size = file.getEndPos() catch return null;
     if (size >= buffer.len) return null;
     const count = file.readAll(buffer[0..@intCast(size)]) catch return null;
-    const text = buffer[0..count];
+    return findCaption(buffer[0..count], phrase);
+}
+
+fn findCaption(text: []const u8, phrase: []const u8) ?f64 {
     if (!std.unicode.utf8ValidateSlice(text)) return null;
     var lines = std.mem.splitScalar(u8, text, '\n');
     var cue: ?f64 = null;

@@ -102,6 +102,8 @@ const Session = struct {
     subtitle: ?std.fs.File = null,
     mime: []const u8 = undefined,
     preview_dir: ?[]const u8 = null,
+    thumbnail_mutex: std.Thread.Mutex = .{},
+    thumbnail_attempts: u8 = 0,
 
     fn prepare(self: *Session) void {
         self.prepareMedia() catch |err| {
@@ -144,7 +146,7 @@ const Session = struct {
         // The UI can request a browser-compatible encode if its decoder rejects the result.
         if (!self.transcode) {
             const args = try std.mem.concat(arena, []const u8, &.{ common, &.{ "-c", "copy" }, format_flags, destination });
-            if (try self.runFfmpeg(args)) {
+            if (try self.runFfmpeg(args, null)) {
                 try self.openPreview(preview_path, ffmpeg, full_dir);
                 return;
             }
@@ -162,7 +164,7 @@ const Session = struct {
             "-threads",        "2",
         };
         const args = try std.mem.concat(arena, []const u8, &.{ common, video_codec, scale, format_flags, destination });
-        if (!try self.runFfmpeg(args)) return error.PreviewConversionFailed;
+        if (!try self.runFfmpeg(args, null)) return error.PreviewConversionFailed;
         try self.openPreview(preview_path, ffmpeg, full_dir);
     }
 
@@ -206,7 +208,7 @@ const Session = struct {
                 "-i",         self.path,      "-map",                "0:s:0",     "-c:s",     "webvtt",
                 "-fs",        "4194304",      subtitle_path,
             };
-            if (self.runFfmpeg(args) catch false) self.subtitle = openSubtitle(subtitle_path);
+            if (self.runFfmpeg(args, null) catch false) self.subtitle = openSubtitle(subtitle_path);
         }
     }
 
@@ -252,22 +254,70 @@ const Session = struct {
         return if (selected) |match| match.file else null;
     }
 
-    fn runFfmpeg(self: *Session, args: []const []const u8) !bool {
+    fn thumbnail(self: *Session, time: []const u8) !?std.fs.File {
+        const seconds = std.fmt.parseUnsigned(u32, time, 10) catch return null;
+        if (seconds > 365 * 24 * 60 * 60 or !self.thumbnail_mutex.tryLock()) return null;
+        defer self.thumbnail_mutex.unlock();
+        if (self.stopping.load(.acquire)) return null;
+        if (!std.mem.startsWith(u8, self.mime, "video/")) return null;
+        const directory = self.preview_dir orelse try self.prepareDirectory();
+        const allocator = self.app.allocator;
+        const name = try std.fmt.allocPrint(allocator, "timeline-{d}.jpg", .{seconds});
+        defer allocator.free(name);
+        const path = try std.fs.path.join(allocator, &.{ directory, name });
+        defer allocator.free(path);
+        if (paths.openRegularFile(path)) |file| return file else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        if (self.thumbnail_attempts >= 24) return null;
+        var diagnostics: std.Io.Writer.Discarding = .init(&.{});
+        const ffmpeg = download.findFfmpeg(allocator, self.app.env, &diagnostics.writer) catch return null;
+        self.thumbnail_attempts += 1;
+        const args: []const []const u8 = &.{
+            ffmpeg,            "-hide_banner",         "-loglevel",           "error",                                              "-nostdin", "-y",
+            "-max_alloc",      "134217728",            "-protocol_whitelist", "file",                                               "-threads", "1",
+            "-f",              self.media_type.format, "-ss",                 time,                                                 "-i",       self.path,
+            "-map",            "0:V:0",                "-frames:v",           "1",                                                  "-an",      "-sn",
+            "-filter_threads", "1",                    "-vf",                 "scale=192:108:force_original_aspect_ratio=decrease", "-c:v",     "mjpeg",
+            "-threads",        "1",                    "-f",                  "mjpeg",                                              path,
+        };
+        if (self.runFfmpeg(args, 6 * std.time.ns_per_s) catch false) {
+            const file = paths.openRegularFile(path) catch return null;
+            const size = file.getEndPos() catch 0;
+            if (size > 0 and size < 256 * 1024) return file;
+            file.close();
+        }
+        std.fs.deleteFileAbsolute(path) catch {};
+        return null;
+    }
+
+    const ProcessDeadline = struct {
+        session: *Session,
+        timer: std.time.Timer,
+        timeout: ?u64,
+
+        fn readStop(context: *const anyopaque) !?download.Interruption {
+            const self: *const ProcessDeadline = @ptrCast(@alignCast(context));
+            if (self.session.stopping.load(.acquire)) return .cancel;
+            var timer = self.timer;
+            if (self.timeout) |limit| if (timer.read() >= limit) return .cancel;
+            return null;
+        }
+    };
+
+    fn runFfmpeg(self: *Session, args: []const []const u8, timeout: ?u64) !bool {
         var sink: std.Io.Writer.Discarding = .init(&.{});
         var action: ?download.Interruption = null;
+        const deadline: ProcessDeadline = .{ .session = self, .timer = try std.time.Timer.start(), .timeout = timeout };
         const status = try download.runHook(self.app.allocator, self.app.env, args, &sink.writer, .{
             .log = &sink.writer,
             .results_path = "",
             .live = false,
             .process_group_key = self.secret,
-            .control = .{ .context = self, .read = readStop, .applied = &action },
+            .control = .{ .context = &deadline, .read = ProcessDeadline.readStop, .applied = &action },
         });
         return status == 0 and action == null;
-    }
-
-    fn readStop(context: *const anyopaque) !?download.Interruption {
-        const self: *const Session = @ptrCast(@alignCast(context));
-        return if (self.stopping.load(.acquire)) .cancel else null;
     }
 };
 
@@ -457,6 +507,13 @@ fn handleRequest(session: *Session, stream: std.net.Stream) !void {
         try sendFile(session, &request, session.media, session.mime, headers);
     } else if (status == .ready and std.mem.eql(u8, route, "captions.vtt") and session.subtitle != null) {
         try sendFile(session, &request, session.subtitle.?, "text/vtt", headers);
+    } else if (status == .ready and std.mem.startsWith(u8, route, "thumbnail/")) {
+        const file = (session.thumbnail(route["thumbnail/".len..]) catch null) orelse {
+            try request.respond("", .{ .status = .not_found, .keep_alive = false, .extra_headers = &headers });
+            return;
+        };
+        defer file.close();
+        try sendFile(session, &request, file, "image/jpeg", headers);
     } else {
         try request.respond("", .{ .status = .not_found, .keep_alive = false, .extra_headers = &headers });
     }

@@ -89,11 +89,16 @@ The screenshots use sample data.
 3. Add jobs and select **Run queue**. Pause, resume, or cancel a running job.
    Requeue failed jobs together and open individual logs.
 4. In **Library**, select **Play** to preview a video or audio file in the app.
-   Use **Open file** for your system player. Group by folder, first tag, or
-   download source. Open **Details** to read available metadata, or **Scan
-   usage** to find missing files and byte-for-byte duplicates.
-   **Search subtitles** finds phrases in matching VTT or SRT files and opens
-   the first matching cue in the player.
+   Playback resumes at the last saved position. Hover over the preview timeline
+   for a frame, or save a timestamp under **Bookmarks**. **Search bookmarks**
+   opens the saved moment across the library. Group files by folder, first tag,
+   download source, or file date. **Scan usage** finds missing files and
+   byte-for-byte duplicates.
+5. **Search subtitles** opens matching cues from nearby VTT and SRT files.
+   Use a language code such as `en-GB` or `eng` to narrow the search. Enable
+   **Include embedded text subtitles** to scan tracks with FFmpeg and ffprobe.
+   Embedded track probing has a 30-second budget and can return partial results.
+   Use the library search field to narrow which files it scans.
 
 **Profiles** save format, destination, and sign-in settings. Use a hostname or
 an HTTP(S) URL with `*` in its path to apply settings automatically. **Subscriptions**
@@ -212,8 +217,14 @@ file index and its tags and favorites as JSON.
 `library metadata ID` reads codecs, duration, and embedded tags with ffprobe.
 `library metrics` scans the indexed paths for current sizes, missing files, and
 byte-for-byte duplicate groups. `library search-subtitles 'PHRASE'` finds the
-first matching cue per indexed file in nearby VTT or SRT tracks. These commands
-return JSON.
+first matching cue per indexed file in nearby VTT or SRT tracks. Run
+`library search-embedded-subtitles 'PHRASE'` to include embedded text tracks.
+To narrow the files, add a language (or `'*'` for any language) and a library
+search term. Its JSON response reports whether the scan reached the time limit.
+`library bookmarks [QUERY]` finds saved timestamps by label.
+
+Playback positions and bookmarks live in `playback.json` in the state directory.
+Standard backup files cover the existing library, profiles, and subscriptions.
 
 ### Profiles and subscriptions
 
@@ -346,6 +357,23 @@ Run the CI workflow on the default branch with `sign_windows` enabled. The
 signing job takes the tested Windows package from that run, signs and verifies
 the desktop launcher and assembly, engine, CLI, and setup script, then uploads
 `allonsy-windows-x86_64-signed.zip`.
+
+### macOS release signing
+
+Use the GitHub `macos-signing` environment and restrict deployments to the
+default branch. Set `MACOS_CERTIFICATE_P12` to a base64-encoded Developer ID
+Application certificate export and `MACOS_CERTIFICATE_PASSWORD` to its password.
+Set `MACOS_NOTARY_KEY` to the base64-encoded App Store Connect team API key.
+Keep those values in environment secrets. Set `MACOS_SIGNING_IDENTITY`,
+`MACOS_NOTARY_KEY_ID`, and `MACOS_NOTARY_ISSUER` as environment variables.
+[Apple notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+
+Dispatch CI on the default branch with `sign_macos` enabled. The job downloads
+the tested Apple Silicon and Intel archives from that run, signs the app and
+CLI, submits both packages to Apple, and verifies the stapled app tickets
+before uploading the signed archives.
+
+### Desktop UI testing
 
 The headless WebKit suite exercises the desktop UI with a simulated native
 bridge and checks the packaged landing page. Run it on macOS or supported Linux

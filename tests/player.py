@@ -117,8 +117,12 @@ def exercise_player(engine, directory, host):
         expect_status(endpoint + "../media", 404)
         expect_status(endpoint.replace(urlsplit(endpoint).path, "/00000000000000000000000000000000/") + "media", 404)
         expect_status(endpoint + "close", 404)
+        expect_status(endpoint + "thumbnail/0", 404)
     finally:
         close_player(endpoint)
+    assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, media_ids=[])["data"] == {
+        "complete": True, "hits": [],
+    }
 
     if host is not None:
         subprocess.run(
@@ -138,10 +142,15 @@ def exercise_player(engine, directory, host):
     subprocess.run([
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
         "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=12:duration=1",
-        "-i", str(subtitle), "-c:v", "libx264", "-c:s", "srt", str(video),
+        "-i", str(subtitle), "-c:v", "libx264", "-c:s", "srt", "-metadata:s:s:0", "language=eng", str(video),
     ], check=True, timeout=15)
     original = video.read_bytes()
     id = import_file(video)
+    if shutil.which("ffprobe", path=env["PATH"]):
+        matches = bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="eng", media_ids=[id])
+        assert matches["ok"], matches
+        assert matches["data"] == {"complete": True, "hits": [{"id": id, "track": "Embedded · eng", "seconds": 0}]}
+        assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="fra")["data"]["hits"] == []
     for target, force in (("mp4", False), ("mp4", True), ("webm", True)):
         endpoint = open_player(id, target, force)
         try:
@@ -150,6 +159,11 @@ def exercise_player(engine, directory, host):
             payload = expect_status(endpoint + "media", 200)[1]
             assert (payload[4:8] == b"ftyp" if target == "mp4" else payload.startswith(b"\x1aE\xdf\xa3"))
             assert b"Fixture caption" in expect_status(endpoint + "captions.vtt", 200)[1]
+            if not force:
+                headers, thumb = expect_status(endpoint + "thumbnail/0", 200)
+                assert headers["Content-Type"] == "image/jpeg" and thumb.startswith(b"\xff\xd8")
+                assert expect_status(endpoint + "thumbnail/0", 200)[1] == thumb
+                expect_status(endpoint + "thumbnail/4294967295", 404)
             preview, = preview_root.glob("allonsy-preview-*")
             assert urlsplit(endpoint).path.strip("/") not in preview.name
         finally:
