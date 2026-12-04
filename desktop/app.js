@@ -763,6 +763,8 @@ async function checkPreview(session) {
       return;
     }
     if (state.state === "ready" && !session.ready) {
+      const saved = await session.details;
+      if (playback !== session || session.controller.signal.aborted) return;
       session.ready = true;
       if (state.subtitle) {
         const track = element("track");
@@ -772,9 +774,7 @@ async function checkPreview(session) {
         track.src = session.endpoint + "captions.vtt";
         mediaPlayer.append(track);
       }
-      mediaPlayer.addEventListener("loadedmetadata", async () => {
-        const saved = await session.details;
-        if (playback !== session || session.controller.signal.aborted) return;
+      mediaPlayer.addEventListener("loadedmetadata", () => {
         playerChapters.hidden = false;
         playerTranscript.hidden = !state.subtitle;
         session.position = saved.position_ms;
@@ -790,11 +790,11 @@ async function checkPreview(session) {
         seekControl.max = mediaPlayer.duration;
         seekControl.value = mediaPlayer.currentTime;
         timeline.hidden = !Number.isFinite(mediaPlayer.duration) || mediaPlayer.duration <= 0 || !mediaPlayer.videoWidth;
-        mediaPlayer.play().catch(() => {});
       }, { once: true, signal: session.controller.signal });
       mediaPlayer.hidden = false;
       mediaPlayer.src = session.endpoint + "media";
       playerStatus.textContent = "";
+      mediaPlayer.play().catch(() => {});
     }
     session.timer = window.setTimeout(() => checkPreview(session), session.ready ? 15_000 : 500);
   } catch (error) {

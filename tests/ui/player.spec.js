@@ -14,6 +14,18 @@ function wavFixture() {
   return Buffer.concat([header, samples]);
 }
 
+function serveAudio(route, audio, headers) {
+  const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range ?? "");
+  if (!range) return route.fulfill({ headers, body: audio, contentType: "audio/wav" });
+  const start = Number(range[1]);
+  const end = range[2] ? Math.min(Number(range[2]), audio.length - 1) : audio.length - 1;
+  if (start > end) return route.fulfill({ status: 416, headers: { ...headers, "Content-Range": `bytes */${audio.length}` } });
+  return route.fulfill({
+    status: 206, contentType: "audio/wav", body: audio.subarray(start, end + 1),
+    headers: { ...headers, "Accept-Ranges": "bytes", "Content-Range": `bytes ${start}-${end}/${audio.length}` },
+  });
+}
+
 test("the library player prepares, seeks, navigates, and closes its session", async ({ page, desktop }) => {
   const audio = wavFixture();
   let statusChecks = 0;
@@ -25,7 +37,7 @@ test("the library player prepares, seeks, navigates, and closes its session", as
       statusChecks += 1;
       await route.fulfill({ headers, json: { state: statusChecks === 1 ? "preparing" : "ready", subtitle: true } });
     } else if (resource === "media") {
-      await route.fulfill({ headers, body: audio, contentType: "audio/wav" });
+      await serveAudio(route, audio, headers);
     } else if (resource === "captions.vtt") {
       await route.fulfill({ headers, body: "WEBVTT\n\n00:00:00.500 --> 00:00:01.000\nSample <b>caption</b>\n", contentType: "text/vtt" });
     } else {
@@ -101,7 +113,7 @@ test("restores progress, saves a bookmark, and opens a search hit at its time", 
     const resource = route.request().url().slice(endpoint.length);
     const headers = { "Access-Control-Allow-Origin": "*" };
     if (resource === "status") return route.fulfill({ headers, json: { state: "ready", subtitle: false } });
-    if (resource === "media") return route.fulfill({ headers, body: audio, contentType: "audio/wav" });
+    if (resource === "media") return serveAudio(route, audio, headers);
     if (resource.startsWith("thumbnail/")) return route.fulfill({ headers, body: image, contentType: "image/png" });
     return route.fulfill({ headers, status: 204 });
   });
@@ -121,7 +133,10 @@ test("restores progress, saves a bookmark, and opens a search hit at its time", 
   await page.getByRole("button", { name: "Play", exact: true }).click();
   const media = page.locator("#library-player-media");
   await expect.poll(() => media.evaluate(video => video.currentTime)).toBeGreaterThanOrEqual(0.65);
-  await media.evaluate(video => { video.pause(); video.currentTime = 1.25; });
+  await media.evaluate(video => video.pause());
+  await expect.poll(() => media.evaluate(video => video.paused)).toBe(true);
+  await media.evaluate(video => { video.currentTime = 1.25; });
+  await expect.poll(() => media.evaluate(video => video.currentTime)).toBeCloseTo(1.25, 3);
   await page.locator("#library-player-bookmarks summary").click();
   await page.getByLabel("Add bookmark").fill("Harbour entrance");
   await page.getByRole("button", { name: "Save at current time" }).click();
