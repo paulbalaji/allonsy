@@ -120,6 +120,9 @@ def exercise_player(engine, directory, host):
         expect_status(endpoint + "thumbnail/0", 404)
     finally:
         close_player(endpoint)
+    assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, media_ids=[])["data"] == {
+        "complete": True, "hits": [],
+    }
 
     if host is not None:
         subprocess.run(
@@ -148,7 +151,6 @@ def exercise_player(engine, directory, host):
         assert matches["ok"], matches
         assert matches["data"] == {"complete": True, "hits": [{"id": id, "track": "Embedded · eng", "seconds": 0}]}
         assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="fra")["data"]["hits"] == []
-        assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, media_ids=[])["data"]["hits"] == []
     for target, force in (("mp4", False), ("mp4", True), ("webm", True)):
         endpoint = open_player(id, target, force)
         try:

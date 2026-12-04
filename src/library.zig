@@ -96,6 +96,7 @@ pub fn searchEmbedded(
     query: []const u8,
     language: []const u8,
 ) !SubtitleSearch {
+    if (sidecars.len == items.len) return .{ .hits = sidecars, .complete = true };
     const ffmpeg = try download.findFfmpeg(allocator, env, diagnostics);
     _ = try download.findFfprobe(allocator, env, diagnostics);
     const Track = struct {
