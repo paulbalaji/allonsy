@@ -111,7 +111,7 @@ pub fn searchEmbedded(
         if (seen.contains(item.id) or !std.fs.path.isAbsolute(item.path)) continue;
         const file = paths.openRegularFile(item.path) catch continue;
         file.close();
-        var arena = std.heap.ArenaAllocator.init(allocator);
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
         var discarded: std.Io.Writer.Discarding = .init(&.{});

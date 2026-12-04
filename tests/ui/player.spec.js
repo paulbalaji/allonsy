@@ -93,6 +93,7 @@ test("a decoder error requests one compatible preview and reports preparation fa
 
 test("restores progress, saves a bookmark, and opens a search hit at its time", async ({ page, desktop }) => {
   const audio = wavFixture();
+  const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPIOLYeAAN3Ad6VEiKlAAAAAElFTkSuQmCC", "base64");
   let position_ms = 650;
   let bookmarks = [];
   const file = { id: 37, path: "/fixture/Field recording.wav" };
@@ -101,6 +102,7 @@ test("restores progress, saves a bookmark, and opens a search hit at its time", 
     const headers = { "Access-Control-Allow-Origin": "*" };
     if (resource === "status") return route.fulfill({ headers, json: { state: "ready", subtitle: false } });
     if (resource === "media") return route.fulfill({ headers, body: audio, contentType: "audio/wav" });
+    if (resource.startsWith("thumbnail/")) return route.fulfill({ headers, body: image, contentType: "image/png" });
     return route.fulfill({ headers, status: 204 });
   });
   desktop.state.media.push(file);
@@ -112,6 +114,9 @@ test("restores progress, saves a bookmark, and opens a search hit at its time", 
     return { position_ms, bookmarks };
   });
   desktop.handlers.set("library_search_bookmarks", () => bookmarks.map(mark => ({ id: file.id, ...mark })));
+  // Use the WAV fixture for timing and exercise the visual preview separately
+  // from the native FFmpeg image generation covered by tests/player.py.
+  await page.locator("#library-player-media").evaluate(video => Object.defineProperty(video, "videoWidth", { value: 192 }));
   await page.getByRole("button", { name: "Library", exact: true }).click();
   await page.getByRole("button", { name: "Play", exact: true }).click();
   const media = page.locator("#library-player-media");
@@ -128,4 +133,6 @@ test("restores progress, saves a bookmark, and opens a search hit at its time", 
   await page.getByRole("button", { name: "Find bookmarks" }).click();
   await page.getByRole("button", { name: "Harbour entrance · 0:01" }).click();
   await expect.poll(() => media.evaluate(video => video.currentTime)).toBeGreaterThanOrEqual(1.25);
+  await page.getByRole("slider", { name: "Preview timeline" }).hover();
+  await expect(page.locator("#library-player-hover img")).toBeVisible();
 });
