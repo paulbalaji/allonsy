@@ -64,7 +64,7 @@ fetch() {
 
 validate_slice() {
   local executable=$1 arch=$2
-  xcrun lipo -verify_arch "$arch" "$executable" || return 1
+  xcrun lipo "$executable" -verify_arch "$arch" || return 1
   xcrun vtool -arch "$arch" -show-build "$executable" | awk '
     $1 == "cmd" { command = $2 }
     command == "LC_BUILD_VERSION" && $1 == "platform" { platform = $2 }
