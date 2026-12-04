@@ -659,6 +659,8 @@ fn copyConversionExclusively(temporary: []const u8, destination: []const u8) !vo
         try output.writeAll(buffer[0..count]);
         remaining -= count;
     }
+    // Network filesystems can report delayed write errors only when flushed.
+    try output.sync();
 }
 
 fn discardFailedConversionCopy(output: std.fs.File, destination: []const u8) void {
