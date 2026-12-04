@@ -523,11 +523,40 @@ test "an advertised GPU can fail detection without blocking software conversion"
     try std.testing.expectEqualStrings(if (builtin.os.tag == .macos) videotoolbox.name else nvenc.name, selected.name);
 }
 
-pub fn tryHardwareConversion(parent_allocator: Allocator, env: *const std.process.EnvMap, ffmpeg: []const u8, source: []const u8, destination: []const u8) !bool {
-    if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(destination), ".mp4")) return false;
+pub fn convertMp4(parent_allocator: Allocator, env: *const std.process.EnvMap, ffmpeg: []const u8, source: []const u8, destination: []const u8) !u8 {
     var arena = std.heap.ArenaAllocator.init(parent_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
+    var random: [16]u8 = undefined;
+    std.crypto.random.bytes(&random);
+    const name = ".allonsy-convert-" ++ std.fmt.bytesToHex(random, .lower);
+    const folder = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(destination) orelse return error.InvalidOutputPath, name });
+    if (builtin.os.tag == .windows) try std.fs.makeDirAbsolute(folder) else try std.posix.mkdir(folder, 0o700);
+    defer std.fs.deleteTreeAbsolute(folder) catch {};
+    const temporary = try std.fs.path.join(allocator, &.{ folder, std.fs.path.basename(destination) });
+
+    if (!(tryHardwareConversion(allocator, env, ffmpeg, source, temporary) catch false)) {
+        // FFmpeg can leave a partial file before reporting a hardware failure.
+        std.fs.deleteFileAbsolute(temporary) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        var child = std.process.Child.init(&.{ ffmpeg, "-nostdin", "-n", "-i", source, temporary }, allocator);
+        child.env_map = env;
+        if (builtin.os.tag == .windows) child.create_no_window = true;
+        const status = exitCode(try child.spawnAndWait());
+        if (status != 0) return status;
+    }
+
+    if (!hasConvertedFile(temporary)) return error.ConversionOutputMissing;
+    if (!publishConversion(temporary, destination)) {
+        if (std.fs.cwd().statFile(destination)) |_| return error.PathAlreadyExists else |_| {}
+        return error.ConversionPublishFailed;
+    }
+    return 0;
+}
+
+fn tryHardwareConversion(allocator: Allocator, env: *const std.process.EnvMap, ffmpeg: []const u8, source: []const u8, temporary: []const u8) !bool {
     const encoder = detectH264Encoder(allocator, env, ffmpeg) orelse return false;
     var diagnostics: std.Io.Writer.Discarding = .init(&.{});
     const ffprobe = findFfprobe(allocator, env, &diagnostics.writer) catch return false;
@@ -538,18 +567,10 @@ pub fn tryHardwareConversion(parent_allocator: Allocator, env: *const std.proces
     // H.264 hardware settings below preserve the common 8-bit video format.
     // Keep FFmpeg's normal conversion for other pixel formats and audio files.
     if (!isStandardH264Input(formats)) return false;
-    return runHardwareConversion(allocator, env, encoder, ffmpeg, source, destination);
+    return runHardwareConversion(allocator, env, encoder, ffmpeg, source, temporary);
 }
 
-fn runHardwareConversion(allocator: Allocator, env: *const std.process.EnvMap, encoder: H264Encoder, ffmpeg: []const u8, source: []const u8, destination: []const u8) !bool {
-    var random: [16]u8 = undefined;
-    std.crypto.random.bytes(&random);
-    const name = ".allonsy-convert-" ++ std.fmt.bytesToHex(random, .lower);
-    const folder = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(destination) orelse return false, name });
-    if (builtin.os.tag == .windows) try std.fs.makeDirAbsolute(folder) else try std.posix.mkdir(folder, 0o700);
-    defer std.fs.deleteTreeAbsolute(folder) catch {};
-    const temporary = try std.fs.path.join(allocator, &.{ folder, "converted.mp4" });
-
+fn runHardwareConversion(allocator: Allocator, env: *const std.process.EnvMap, encoder: H264Encoder, ffmpeg: []const u8, source: []const u8, temporary: []const u8) !bool {
     const options = try encoder.arguments(allocator, null);
     const args = try std.mem.concat(allocator, []const u8, &.{
         &.{ ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n" },
@@ -560,10 +581,12 @@ fn runHardwareConversion(allocator: Allocator, env: *const std.process.EnvMap, e
     });
     var diagnostics: std.Io.Writer.Discarding = .init(&.{});
     const status = runHook(allocator, env, args, &diagnostics.writer, .{ .log = &diagnostics.writer, .results_path = "", .live = false }) catch return false;
-    if (status != 0) return false;
+    return status == 0 and hasConvertedFile(temporary);
+}
+
+fn hasConvertedFile(temporary: []const u8) bool {
     const result = std.fs.cwd().statFile(temporary) catch return false;
-    if (result.kind != .file or result.size == 0) return false;
-    return publishConversion(temporary, destination);
+    return result.kind == .file and result.size != 0;
 }
 
 fn isStandardH264Input(formats: []const u8) bool {
@@ -598,7 +621,7 @@ fn publishConversion(temporary: []const u8, destination: []const u8) bool {
     }
 }
 
-test "a failed or superseded hardware conversion never publishes partial output" {
+test "a failed MP4 conversion leaves the filename available for retry" {
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     var fixture = std.testing.tmpDir(.{ .iterate = true });
     defer fixture.cleanup();
@@ -607,27 +630,43 @@ test "a failed or superseded hardware conversion never publishes partial output"
     const allocator = arena.allocator();
     const script =
         \\#!/bin/sh
+        \\case " $* " in
+        \\  *' -encoders '*) printf ' V..... h264_videotoolbox\n V..... h264_nvenc\n'; exit 0 ;;
+        \\  *' -f null '*) exit 0 ;;
+        \\esac
         \\for output; do :; done
+        \\case "$output" in */.allonsy-convert-*/output.mp4) ;; *) exit 20 ;; esac
+        \\case " $* " in
+        \\  *' -c:v h264_'*) printf 'Attempted' > "$HOME/hardware-attempted"; printf 'Partial hardware output' > "$output"; exit 19 ;;
+        \\esac
+        \\if test -e "$output"; then exit 21; fi
         \\printf 'Encoded' > "$output"
-        \\test "${LANG:-}" = 'C'
+        \\if test "${LANG:-}" != 'C'; then exit 18; fi
     ;
     try fixture.dir.writeFile(.{ .sub_path = "ffmpeg", .data = script });
+    try fixture.dir.writeFile(.{ .sub_path = "ffprobe", .data = "#!/bin/sh\nprintf 'yuv420p\\n'\n" });
     const file = try fixture.dir.openFile("ffmpeg", .{});
     defer file.close();
     try file.chmod(0o755);
+    const probe = try fixture.dir.openFile("ffprobe", .{});
+    defer probe.close();
+    try probe.chmod(0o755);
     const executable = try fixture.dir.realpathAlloc(allocator, "ffmpeg");
     const directory = try fixture.dir.realpathAlloc(allocator, ".");
     const output = try std.fs.path.join(allocator, &.{ directory, "output.mp4" });
     var env = std.process.EnvMap.init(allocator);
     defer env.deinit();
+    try env.put("PATH", directory);
+    try env.put("HOME", directory);
 
-    try std.testing.expect(!try runHardwareConversion(allocator, &env, videotoolbox, executable, "input.mkv", output));
+    try std.testing.expectEqual(@as(u8, 18), try convertMp4(allocator, &env, executable, "input.mkv", output));
+    try std.testing.expectEqualStrings("Attempted", try fixture.dir.readFileAlloc(allocator, "hardware-attempted", 64));
     try std.testing.expectError(error.FileNotFound, fixture.dir.statFile("output.mp4"));
     try env.put("LANG", "C");
-    try std.testing.expect(try runHardwareConversion(allocator, &env, videotoolbox, executable, "input.mkv", output));
+    try std.testing.expectEqual(@as(u8, 0), try convertMp4(allocator, &env, executable, "input.mkv", output));
     try std.testing.expectEqualStrings("Encoded", try fixture.dir.readFileAlloc(allocator, "output.mp4", 64));
     try fixture.dir.writeFile(.{ .sub_path = "output.mp4", .data = "Existing output" });
-    try std.testing.expect(!try runHardwareConversion(allocator, &env, videotoolbox, executable, "input.mkv", output));
+    try std.testing.expectError(error.PathAlreadyExists, convertMp4(allocator, &env, executable, "input.mkv", output));
     try std.testing.expectEqualStrings("Existing output", try fixture.dir.readFileAlloc(allocator, "output.mp4", 64));
 
     var entries = fixture.dir.iterate();

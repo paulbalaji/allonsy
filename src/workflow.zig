@@ -769,7 +769,14 @@ pub const App = struct {
                     else => return err,
                 }
                 const ffmpeg = try download.findFfmpeg(self.allocator, self.env, self.stderr);
-                if (download.tryHardwareConversion(self.allocator, self.env, ffmpeg, item.path, output) catch false) return 0;
+                if (std.ascii.eqlIgnoreCase(fs.path.extension(output), ".mp4")) {
+                    return download.convertMp4(self.allocator, self.env, ffmpeg, item.path, output) catch |err| switch (err) {
+                        error.PathAlreadyExists => self.report("Choose a new output filename. The selected file already exists.", .{}),
+                        error.ConversionOutputMissing => self.report("FFmpeg did not produce a converted file.", .{}),
+                        error.ConversionPublishFailed => self.report("Could not safely save the converted file to the selected folder.", .{}),
+                        else => err,
+                    };
+                }
                 return runProcess(self.allocator, self.env, &.{ ffmpeg, "-nostdin", "-n", "-i", item.path, output });
             },
         }
