@@ -687,8 +687,8 @@ pub const App = struct {
             .export_json => try writeJson(self.stdout, try self.libraryDocument()),
             .metrics => try writeJson(self.stdout, try self.libraryMetrics()),
             .metadata => |id| try writeJson(self.stdout, try self.libraryMetadata(id)),
-            .search_subtitles => |query| try writeJson(self.stdout, try self.searchSubtitles(query)),
-            .search_embedded_subtitles => |request| try writeJson(self.stdout, try self.searchCaptions(request.query, request.language, true)),
+            .search_subtitles => |query| try writeJson(self.stdout, try self.searchSubtitles(query, "")),
+            .search_embedded_subtitles => |request| try writeJson(self.stdout, try self.searchEmbeddedSubtitles(request.query, request.language, request.file_query)),
             .bookmarks => |query| try writeJson(self.stdout, try self.searchBookmarks(query orelse "")),
             .list => |query| {
                 const guard = try self.store.lock();
@@ -780,17 +780,29 @@ pub const App = struct {
         return media_library.measure(self.allocator, catalog.media);
     }
 
-    pub fn searchSubtitles(self: App, query: []const u8) ![]media_library.SubtitleHit {
-        return self.searchCaptions(query, "", false);
+    fn subtitleLanguage(language: []const u8) ![]const u8 {
+        const tag = std.mem.trim(u8, language, " \t\r\n");
+        if (tag.len > 35) return error.InvalidSubtitleLanguage;
+        return if (eq(u8, tag, "*")) "" else tag;
     }
 
-    pub fn searchCaptions(self: App, query: []const u8, language: []const u8, embedded: bool) ![]media_library.SubtitleHit {
+    pub fn searchSubtitles(self: App, query: []const u8, language: []const u8) ![]media_library.SubtitleHit {
         const catalog = try self.libraryDocument();
-        const filter = std.mem.trim(u8, language, " \t\r\n");
-        if (filter.len > 35) return error.InvalidSubtitleLanguage;
-        const sidecars = try media_library.searchSubtitles(self.allocator, catalog.media, query, filter);
-        if (!embedded) return sidecars;
-        return media_library.searchEmbedded(self.allocator, self.env, self.stderr, catalog.media, sidecars, query, filter);
+        return media_library.searchSubtitles(self.allocator, catalog.media, query, try subtitleLanguage(language));
+    }
+
+    pub fn searchEmbeddedSubtitles(self: App, query: []const u8, language: []const u8, filter: []const u8) !media_library.SubtitleSearch {
+        const catalog = try self.libraryDocument();
+        var filtered: std.ArrayList(state.Media) = .empty;
+        if (filter.len != 0) {
+            for (catalog.media) |item| {
+                if (matchesMedia(item, filter)) try filtered.append(self.allocator, item);
+            }
+        }
+        const files = if (filter.len == 0) catalog.media else filtered.items;
+        const tag = try subtitleLanguage(language);
+        const sidecars = try media_library.searchSubtitles(self.allocator, files, query, tag);
+        return media_library.searchEmbedded(self.allocator, self.env, self.stderr, files, sidecars, query, tag);
     }
 
     pub fn playbackDetails(self: App, id: u64) !playback.Entry {
@@ -869,7 +881,7 @@ pub const App = struct {
         if (!fs.path.isAbsolute(item.path)) return error.MediaProbeFailed;
         const file = paths.openRegularFile(item.path) catch return error.MediaProbeFailed;
         defer file.close();
-        const json = download.probeMedia(self.allocator, self.env, self.stderr, item.path) catch return error.MediaProbeFailed;
+        const json = download.probeMedia(self.allocator, self.env, self.stderr, item.path, download.media_probe_timeout) catch return error.MediaProbeFailed;
         defer self.allocator.free(json);
         return std.json.parseFromSliceLeaky(std.json.Value, self.allocator, json, .{ .allocate = .alloc_always }) catch return error.MediaProbeFailed;
     }

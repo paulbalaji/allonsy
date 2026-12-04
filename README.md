@@ -97,6 +97,8 @@ The screenshots use sample data.
 5. **Search subtitles** opens matching cues from nearby VTT and SRT files.
    Use a language code such as `en-GB` or `eng` to narrow the search. Enable
    **Include embedded text subtitles** to scan tracks with FFmpeg and ffprobe.
+   Embedded scans return partial results if they reach the 30-second budget.
+   Use the library search field to narrow which files they scan.
 
 **Profiles** save format, destination, and sign-in settings. Use a hostname or
 an HTTP(S) URL with `*` in its path to apply settings automatically. **Subscriptions**
@@ -216,9 +218,10 @@ file index and its tags and favorites as JSON.
 `library metrics` scans the indexed paths for current sizes, missing files, and
 byte-for-byte duplicate groups. `library search-subtitles 'PHRASE'` finds the
 first matching cue per indexed file in nearby VTT or SRT tracks. Run
-`library search-embedded-subtitles 'PHRASE' [LANGUAGE]` to include embedded text
-tracks and optionally select a language. `library bookmarks [QUERY]` finds
-saved timestamps by label. These commands return JSON.
+`library search-embedded-subtitles 'PHRASE'` to include embedded text tracks.
+To narrow the files, add a language (or `'*'` for any language) and a library
+search term. Its JSON response reports whether the scan reached the time limit.
+`library bookmarks [QUERY]` finds saved timestamps by label.
 
 Playback positions and bookmarks live in `playback.json` in the state directory.
 Standard backup files cover the existing library, profiles, and subscriptions.

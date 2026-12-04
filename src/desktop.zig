@@ -57,6 +57,7 @@ const Request = struct {
     position_ms: ?u64 = null,
     language: []const u8 = "",
     embedded: bool = false,
+    filter: []const u8 = "",
     source: ?[]const u8 = null,
     output: ?[]const u8 = null,
     tags: []const u8 = "",
@@ -160,7 +161,12 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
         .library_metrics => try respond(output, try app.libraryMetrics()),
         .library_dates => try respond(output, try app.libraryDates()),
         .library_metadata => try respond(output, try app.libraryMetadata(request.id orelse return error.MissingId)),
-        .library_search_subtitles => try respond(output, try app.searchCaptions(request.source orelse "", request.language, request.embedded)),
+        .library_search_subtitles => {
+            const query = request.source orelse "";
+            if (request.embedded) {
+                try respond(output, try app.searchEmbeddedSubtitles(query, request.language, request.filter));
+            } else try respond(output, try app.searchSubtitles(query, request.language));
+        },
         .library_search_bookmarks => try respond(output, try app.searchBookmarks(request.source orelse "")),
         .playback_details => try respond(output, try app.playbackDetails(request.id orelse return error.MissingId)),
         .playback_position => try respond(output, try app.changePlayback(request.id orelse return error.MissingId, .{

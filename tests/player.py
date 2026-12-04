@@ -146,8 +146,9 @@ def exercise_player(engine, directory, host):
     if shutil.which("ffprobe", path=env["PATH"]):
         matches = bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="eng")
         assert matches["ok"], matches
-        assert matches["data"] == [{"id": id, "track": "Embedded · eng", "seconds": 0}]
-        assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="fra")["data"] == []
+        assert matches["data"] == {"complete": True, "hits": [{"id": id, "track": "Embedded · eng", "seconds": 0}]}
+        assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="fra")["data"]["hits"] == []
+        assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, filter="missing")["data"]["hits"] == []
     for target, force in (("mp4", False), ("mp4", True), ("webm", True)):
         endpoint = open_player(id, target, force)
         try:

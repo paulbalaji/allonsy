@@ -45,7 +45,10 @@ test("reconciliation is only available for enabled subscriptions", async ({ page
 
 test("searches subtitle phrases and lists matching files at the caption time", async ({ page, desktop }) => {
   desktop.state.media.push({ id: 12, path: "/fixture/Movies/Field recording.mkv" });
-  desktop.handlers.set("library_search_subtitles", () => [{ id: 12, track: "Field recording.en.vtt", seconds: 2.5 }]);
+  desktop.handlers.set("library_search_subtitles", ({ embedded }) => {
+    const hits = [{ id: 12, track: "Field recording.en.vtt", seconds: 2.5 }];
+    return embedded ? { hits, complete: false } : hits;
+  });
   await page.getByRole("button", { name: "Library", exact: true }).click();
   await expect(page.locator("#media").getByText("Field recording.mkv", { exact: true })).toBeVisible();
   await page.getByText("Search subtitles", { exact: true }).click();
@@ -61,4 +64,5 @@ test("searches subtitle phrases and lists matching files at the caption time", a
   await expect.poll(() => desktop.calls).toContainEqual({
     op: "library_search_subtitles", source: "coastal survey", language: "en", embedded: true,
   });
+  await expect(page.getByText(/1 match before the scan timed out/)).toBeVisible();
 });

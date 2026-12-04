@@ -155,7 +155,7 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 #library-player-timeline { position: relative; margin-top: 10px; }
 #library-player-timeline input { display: block; padding: 0; accent-color: var(--mint); }
 #library-player-hover { position: absolute; z-index: 1; bottom: 100%; left: 50%; transform: translateX(-50%); padding: 5px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--input); text-align: center; pointer-events: none; }
-#library-player-hover img { display: block; border-radius: 3px; }
+#library-player-hover img { display: block; width: 192px; height: 108px; object-fit: contain; border-radius: 3px; }
 #library-player-hover output { font: 12px var(--mono); color: var(--mint); }
 #library-player-bookmark-form { display: flex; gap: 8px; align-items: end; margin-top: 10px; }
 #library-player-bookmark-form label { flex: 1; }

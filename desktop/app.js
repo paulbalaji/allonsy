@@ -437,14 +437,19 @@ async function searchLibrarySubtitles(event) {
   const results = $("#library-subtitle-results");
   const language = form.elements.namedItem("language").value.trim();
   const embedded = form.elements.namedItem("embedded").checked;
+  const filter = $("#search").value.trim();
   const search = { source: query };
   if (language) search.language = language;
-  if (embedded) search.embedded = true;
+  if (embedded) {
+    search.embedded = true;
+    if (filter) search.filter = filter;
+  }
   submit.disabled = true;
   status.textContent = embedded ? "Searching files and embedded subtitle tracks…" : "Searching subtitle files…";
   results.replaceChildren();
   try {
-    const matches = await request("library_search_subtitles", search);
+    const response = await request("library_search_subtitles", search);
+    const matches = embedded ? response.hits : response;
     const files = new Map(snapshot.media.map(file => [file.id, file]));
     for (const match of matches) {
       const file = files.get(match.id);
@@ -456,7 +461,9 @@ async function searchLibrarySubtitles(event) {
       results.append(result);
     }
     const count = results.childElementCount;
-    status.textContent = count ? `${count} matching ${count === 1 ? "file" : "files"}` : "No matching subtitles.";
+    if (embedded && !response.complete) {
+      status.textContent = `${count} ${count === 1 ? "match" : "matches"} before the scan timed out. Narrow the library search to scan fewer files.`;
+    } else status.textContent = count ? `${count} matching ${count === 1 ? "file" : "files"}` : "No matching subtitles.";
   } catch (error) {
     status.textContent = error.message ?? String(error);
   } finally {
@@ -635,10 +642,29 @@ function showTimelinePreview(seconds) {
   const frame = Math.floor(Math.min(seconds, Math.max(0, duration - 0.2)) / step) * step;
   if (session.hoverFrame === frame) return;
   session.hoverFrame = frame;
-  window.clearTimeout(session.hoverTimer);
   image.hidden = true;
+  queueTimelineFrame(session);
+}
+
+function queueTimelineFrame(session) {
+  window.clearTimeout(session.hoverTimer);
+  if (session.loadingFrame || session.hoverFrame === null) return;
   session.hoverTimer = window.setTimeout(() => {
-    if (playback === session && !hoverPreview.hidden) image.src = session.endpoint + "thumbnail/" + frame;
+    if (playback !== session || hoverPreview.hidden || !session.endpoint) return;
+    const frame = session.hoverFrame;
+    const image = new Image(192, 108);
+    image.crossOrigin = "anonymous";
+    image.alt = "";
+    session.loadingFrame = true;
+    function complete(loaded) {
+      session.loadingFrame = false;
+      if (playback !== session || hoverPreview.hidden) return;
+      if (frame !== session.hoverFrame) queueTimelineFrame(session);
+      else if (loaded) $("img", hoverPreview).replaceWith(image);
+    }
+    image.addEventListener("load", () => complete(true), { once: true });
+    image.addEventListener("error", () => complete(false), { once: true });
+    image.src = session.endpoint + "thumbnail/" + frame;
   }, 140);
 }
 
@@ -752,6 +778,9 @@ async function checkPreview(session) {
         const start = session.startAt ?? saved.position_ms / 1000;
         if (start > 0 && start < mediaPlayer.duration) seekPreview(start);
         playerBookmarks.hidden = false;
+        if (saved.unavailable) {
+          $("#library-player-bookmark-status").textContent = "Saved playback could not be read.";
+        }
         renderPlayerBookmarks(session);
         seekControl.max = mediaPlayer.duration;
         seekControl.value = mediaPlayer.currentTime;
@@ -772,7 +801,7 @@ async function playLibraryFile(file, { transcode = false, startAt } = {}) {
   releasePlayback();
   const details = Promise.resolve(positionWrites.get(file.id))
     .then(() => request("playback_details", { id: file.id }))
-    .catch(() => ({ position_ms: 0, bookmarks: [] }));
+    .catch(() => ({ position_ms: 0, bookmarks: [], unavailable: true }));
   const session = { file, transcode, startAt, details, lastProgress: Date.now(), controller: new AbortController() };
   playback = session;
   playerPanel.hidden = false;
@@ -845,8 +874,6 @@ function hideTimelinePreview() {
 }
 seekControl.addEventListener("pointerleave", hideTimelinePreview);
 seekControl.addEventListener("blur", hideTimelinePreview);
-$("img", hoverPreview).addEventListener("load", event => { event.currentTarget.hidden = false; });
-$("img", hoverPreview).addEventListener("error", event => { event.currentTarget.hidden = true; });
 $("#library-player-bookmark-form").addEventListener("submit", event => {
   event.preventDefault();
   const seconds = mediaPlayer.currentTime;

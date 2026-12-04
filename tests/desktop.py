@@ -201,6 +201,9 @@ def main():
         assert request("snapshot")["data"]["subscriptions"][0]["enabled"] is True
         env["XDG_STATE_HOME"] = original
         if os.environ.get("ALLONSY_TEST_FFPROBE") == "1":
+            assert json.loads(run_cli("library", "search-embedded-subtitles", "coastal survey", "*", "résumé")) == {
+                "complete": True, "hits": matches,
+            }
             tone = Path(directory) / "Metadata fixture.wav"
             with wave.open(str(tone), "wb") as output:
                 output.setparams((1, 2, 8000, 8000, "NONE", "not compressed"))

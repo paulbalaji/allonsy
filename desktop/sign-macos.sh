@@ -18,6 +18,8 @@ cleanup() {
   rm -r -- "$work"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 package="$work/package"
 mkdir "$package"

@@ -95,7 +95,7 @@ pub const LibraryAction = union(enum) {
     metrics,
     metadata: u64,
     search_subtitles: []const u8,
-    search_embedded_subtitles: struct { query: []const u8, language: []const u8 },
+    search_embedded_subtitles: struct { query: []const u8, language: []const u8, file_query: []const u8 },
     bookmarks: ?[]const u8,
     import_file: []const u8,
     favorite: struct { id: u64, enabled: bool },
@@ -188,7 +188,7 @@ const Arity = enum {
     optional,
     one,
     two,
-    one_or_two,
+    one_to_three,
     one_or_more,
 
     fn accepts(arity: Arity, count: usize) bool {
@@ -197,7 +197,7 @@ const Arity = enum {
             .optional => count <= 1,
             .one => count == 1,
             .two => count == 2,
-            .one_or_two => count == 1 or count == 2,
+            .one_to_three => count >= 1 and count <= 3,
             .one_or_more => count != 0,
         };
     }
@@ -257,7 +257,7 @@ const library_commands = [_]Command{
     .{ .usage = "metrics", .operation = .library_metrics, .arity = .none },
     .{ .usage = "metadata ID", .operation = .library_metadata, .arity = .one },
     .{ .usage = "search-subtitles QUERY", .operation = .library_search_subtitles, .arity = .one },
-    .{ .usage = "search-embedded-subtitles QUERY [LANGUAGE]", .operation = .library_search_embedded_subtitles, .arity = .one_or_two },
+    .{ .usage = "search-embedded-subtitles QUERY [LANGUAGE [FILE_QUERY]]", .operation = .library_search_embedded_subtitles, .arity = .one_to_three },
     .{ .usage = "bookmarks [QUERY]", .operation = .library_bookmarks, .arity = .optional },
     .{ .usage = "import FILE", .operation = .library_import, .arity = .one },
     .{ .usage = "favorite ID on|off", .operation = .library_favorite, .arity = .two },
@@ -552,7 +552,8 @@ fn makeAction(
         .library_search_subtitles => .{ .library = .{ .search_subtitles = args[0] } },
         .library_search_embedded_subtitles => .{ .library = .{ .search_embedded_subtitles = .{
             .query = args[0],
-            .language = if (args.len == 2) args[1] else "",
+            .language = if (args.len >= 2) args[1] else "",
+            .file_query = if (args.len == 3) args[2] else "",
         } } },
         .library_bookmarks => .{ .library = .{ .bookmarks = if (args.len == 0) null else args[0] } },
         .library_import => .{ .library = .{ .import_file = args[0] } },

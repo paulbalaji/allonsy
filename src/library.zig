@@ -25,6 +25,11 @@ pub const SubtitleHit = struct {
     seconds: f64,
 };
 
+pub const SubtitleSearch = struct {
+    hits: []SubtitleHit,
+    complete: bool,
+};
+
 pub fn searchSubtitles(allocator: Allocator, items: []const state.Media, query: []const u8, language: []const u8) ![]SubtitleHit {
     const phrase = std.mem.trim(u8, query, " \t\r\n");
     if (phrase.len == 0 or phrase.len > 512) return error.InvalidSubtitleQuery;
@@ -90,7 +95,7 @@ pub fn searchEmbedded(
     sidecars: []SubtitleHit,
     query: []const u8,
     language: []const u8,
-) ![]SubtitleHit {
+) !SubtitleSearch {
     const ffmpeg = try download.findFfmpeg(allocator, env, diagnostics);
     _ = try download.findFfprobe(allocator, env, diagnostics);
     const Track = struct {
@@ -107,15 +112,23 @@ pub fn searchEmbedded(
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(allocator);
     for (sidecars) |item| try seen.put(allocator, item.id, {});
-    for (items) |item| {
+    const time_limit = 30 * std.time.ns_per_s;
+    var scan = try std.time.Timer.start();
+    var index_in_library = items.len;
+    scan_files: while (index_in_library > 0) {
+        index_in_library -= 1;
+        const item = items[index_in_library];
         if (seen.contains(item.id) or !std.fs.path.isAbsolute(item.path)) continue;
+        if (scan.read() >= time_limit) break;
         const file = paths.openRegularFile(item.path) catch continue;
         file.close();
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
         var discarded: std.Io.Writer.Discarding = .init(&.{});
-        const metadata = download.probeMedia(scratch, env, &discarded.writer, item.path) catch continue;
+        const probe_time = @min(time_limit -| scan.read(), download.media_probe_timeout);
+        if (probe_time == 0) break;
+        const metadata = download.probeMedia(scratch, env, &discarded.writer, item.path, probe_time) catch continue;
         const parsed = std.json.parseFromSliceLeaky(Probe, scratch, metadata, .{ .ignore_unknown_fields = true }) catch continue;
         for (parsed.streams) |track| {
             const index = track.index orelse continue;
@@ -124,7 +137,11 @@ pub fn searchEmbedded(
             for (text_codecs) |codec| {
                 if (std.mem.eql(u8, codec, track.codec_name)) break;
             } else continue;
-            const caption = download.extractSubtitle(scratch, env, ffmpeg, item.path, index) catch continue;
+            var track_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer track_arena.deinit();
+            const extract_time = @min(time_limit -| scan.read(), download.media_probe_timeout);
+            if (extract_time == 0) break :scan_files;
+            const caption = download.extractSubtitle(track_arena.allocator(), env, ffmpeg, item.path, index, extract_time) catch continue;
             const seconds = findCaption(caption, phrase) orelse continue;
             try hits.append(allocator, .{
                 .id = item.id,
@@ -139,7 +156,7 @@ pub fn searchEmbedded(
             return first.id > second.id;
         }
     }.lessThan);
-    return hits.toOwnedSlice(allocator);
+    return .{ .hits = try hits.toOwnedSlice(allocator), .complete = scan.read() < time_limit };
 }
 
 pub fn subtitleLanguageStem(stem: []const u8) ?[]const u8 {
