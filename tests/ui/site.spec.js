@@ -26,8 +26,8 @@ for (const { platform, preferred, width, mobile } of [
     if (preferred) await expect(page.locator(".download-platform.preferred")).toHaveAttribute("data-platform", preferred);
     else await expect(page.locator(".download-platform.preferred")).toHaveCount(0);
     for (const [name, assetPath] of [
-      ["macOS Apple Silicon", "latest/download/allonsy-macos-arm64.dmg"],
-      ["macOS Intel", "latest/download/allonsy-macos-x86_64.dmg"],
+      ["macOS Apple Silicon", "download/v3.5.0/allonsy-macos-arm64.dmg"],
+      ["macOS Intel", "download/v3.5.0/allonsy-macos-x86_64.dmg"],
       ["Windows x64", "download/v3.4.0/allonsy-windows-x86_64-setup.exe"],
       ["Linux x86-64", "download/v3.4.0/allonsy-linux-x86_64.tar.gz"],
     ]) {

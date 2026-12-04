@@ -1,5 +1,6 @@
 """Exercise the released macOS disk image with a generated video and clean PATH."""
 
+from base64 import b64decode
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -11,6 +12,23 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 from player import exercise_player
+
+
+# Generated with FFmpeg testsrc2 (32x32, 4 fps, 1.5 s) and libaom-av1 in IVF.
+AV1 = b64decode("""
+REtJRgAAIABBVjAxIAAgAAQAAAABAAAA/////wAAAADXAAAAAAAAAAAAAAASAAoK
+AAAAAif+bXyAIDLGARQALCAAAJALoM86mVWtoKqqWOAagAEhlTTkvrLelKIaV+Vh
+LazwGDgjYXrRPxj6D7cggTwM0su3S3HlJc5eln6LzN3GnF9ivX2A0+t4WmCD41uE
+dK6VjcwkR0zkIQI9h3AnRtmF6XBp0U5n6BdnNZRbRKLlOEG3fnVLEFNf5s+2ikxv
+dl4EjKQvda+MP4LZcpOMi/Yrl0V44Uy4EFwddDxQtWwTWkdo7sHi1aMXR/TXjZuk
+hy1XcvsrkpbUVAvM5fqo9pD4bjQAAAABAAAAAAAAABIAMjAyAeBAAAAjWYAAASBX
+EADPTypo9wYbxdRZ/PL35N+wceqEURrAAQUTGMhcURSufog6AAAAAgAAAAAAAAAS
+ADI2MgIAggAAI1sAAAEl1xAAF8pNMMh4SVmd9cLRAEQUB8QLidFmNnmCP9SwwzzL
+IVtuXA9m365TNgAAAAMAAAAAAAAAEgAyMjIDAQRAACNcQAABIEEQABrsSyv/vyqM
+zTtxgz/MfuyI0t6yk9jRqpSsz+AEuIpK2g/wKAAAAAQAAAAAAAAAEgAyJDIE4gaI
+ACNegBBDAhJdcQDPUxBi1UVqqx99iJt754PEY/NvQB8AAAAFAAAAAAAAABIAMhsy
+BQQGjAADZAAQRQYUBXUAxeDeoGxvylqgbug=
+""")
 
 
 def test_download(app, directory, base_env):
@@ -44,6 +62,7 @@ def test_download(app, directory, base_env):
         [helpers / "deno", "eval", "console.log(Array.from({ length: 10000 }, (_, i) => i).at(-1))"],
         text=True, env=env, timeout=20,
     ).strip() == "9999"
+    assert (contents / "Resources" / "LICENSE").stat().st_size > 0
     for notice in ("yt-dlp/LICENSE.txt", "Deno/LICENSE.md", "Deno/DEPENDENCY-NOTICES.txt", "FFmpeg/SOURCE.txt"):
         assert (contents / "Resources" / "ThirdParty" / notice).stat().st_size > 0, notice
 
@@ -77,9 +96,15 @@ def test_download(app, directory, base_env):
     subprocess.run([host, "--smoke-test"], env=dict(env, ALLONSY_TEST_PLAYBACK="1"), check=True, timeout=50)
     print("Packaged Allonsy inspected, downloaded, probed, and played a generated video with a system-only PATH")
 
+    decoders = subprocess.check_output([helpers / "ffmpeg", "-hide_banner", "-decoders"],
+                                       env=env, text=True, timeout=15)
+    assert "libdav1d" in decoders
+    av1 = directory / "AV1 fixture.ivf"
+    av1.write_bytes(AV1)
     player_directory = directory.parent / "player"
     player_directory.mkdir()
-    exercise_player(engine, player_directory, None, base_env=base_env, helpers=helpers)
+    exercise_player(engine, player_directory, None, base_env=base_env, helpers=helpers, video_fixture=av1)
+    print("Packaged FFmpeg decoded AV1 in software for previews, thumbnails, and conversion")
 
     # A missing bundled helper must not silently resolve to an external tool.
     external = directory / "external"

@@ -34,6 +34,7 @@ const Active = struct {
     slot: Slot,
     version: []const u8,
     size: usize,
+    sha256: [Sha256.digest_length * 2]u8,
 };
 
 fn lock(store: Store) !std.fs.File {
@@ -89,8 +90,25 @@ fn readActive(allocator: Allocator, directory: std.fs.Dir, bundled_order: u64) ?
     defer allocator.free(content);
     const active = std.json.parseFromSliceLeaky(Active, allocator, content, .{ .allocate = .alloc_always }) catch return null;
     if ((versionOrder(active.version) orelse return null) <= bundled_order or active.size == 0 or active.size > max_asset) return null;
-    const info = std.posix.fstatat(directory.fd, active.slot.filename(), std.posix.AT.SYMLINK_NOFOLLOW) catch return null;
+    const fd = std.posix.openat(directory.fd, active.slot.filename(), .{ .NOFOLLOW = true, .NONBLOCK = true }, 0) catch return null;
+    const file: std.fs.File = .{ .handle = fd };
+    defer file.close();
+    const info = std.posix.fstat(fd) catch return null;
     if (!std.posix.S.ISREG(info.mode) or info.uid != std.posix.geteuid() or info.mode & 0o7077 != 0 or info.mode & 0o500 != 0o500 or info.size != active.size) return null;
+    var digest: [Sha256.digest_length]u8 = undefined;
+    var hasher = Sha256.init(.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    var remaining = active.size;
+    while (remaining > 0) {
+        const count = file.read(buffer[0..@min(remaining, buffer.len)]) catch return null;
+        if (count == 0) return null;
+        hasher.update(buffer[0..count]);
+        remaining -= count;
+    }
+    if ((file.read(buffer[0..1]) catch return null) != 0) return null;
+    hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    if (!std.mem.eql(u8, &hex, &active.sha256)) return null;
     return active;
 }
 
@@ -279,7 +297,7 @@ pub fn update(allocator: Allocator, env: *const std.process.EnvMap, store: Store
     const slot: Slot = if (active != null and active.?.slot == .first) .second else .first;
     const version = try allocator.dupe(u8, release.tag_name);
     errdefer allocator.free(version);
-    try installVerified(scratch, env, directory, store.path, slot, version, bytes);
+    try installVerified(scratch, env, directory, store, slot, version, bytes);
     return .{ .status = .updated, .version = version };
 }
 
@@ -287,7 +305,7 @@ fn installVerified(
     scratch: Allocator,
     env: *const std.process.EnvMap,
     directory: std.fs.Dir,
-    store_path: []const u8,
+    store: Store,
     slot: Slot,
     version: []const u8,
     bytes: []const u8,
@@ -301,7 +319,7 @@ fn installVerified(
         try candidate.chmod(0o500);
         try candidate.sync();
     }
-    const staged_path = try std.fs.path.join(scratch, &.{ store_path, directory_name, &filename });
+    const staged_path = try std.fs.path.join(scratch, &.{ store.path, directory_name, &filename });
     defer scratch.free(staged_path);
     var version_buffer: [256]u8 = undefined;
     const version_output = boundedCommand(scratch, env, &.{
@@ -309,6 +327,12 @@ fn installVerified(
     }, &version_buffer, 30) catch return error.UpdateCannotLaunch;
     if (!std.mem.eql(u8, std.mem.trim(u8, version_output, " \r\n"), version)) return error.UpdateCannotLaunch;
 
+    // A running queue keeps its selected executable path across jobs.
+    const runner = store.lockRunner() catch |err| switch (err) {
+        error.WouldBlock => return error.UpdateQueueActive,
+        else => return err,
+    };
+    defer runner.close();
     try directory.rename(&filename, slot.filename());
     // Persist the executable's directory entry before publishing a selector for it.
     switch (std.posix.errno(std.c.fsync(directory.fd))) {
@@ -318,7 +342,14 @@ fn installVerified(
         .DQUOT => return error.DiskQuota,
         else => |err| return std.posix.unexpectedErrno(err),
     }
-    try writeActive(directory, .{ .slot = slot, .version = version, .size = bytes.len });
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(bytes, &digest, .{});
+    try writeActive(directory, .{
+        .slot = slot,
+        .version = version,
+        .size = bytes.len,
+        .sha256 = std.fmt.bytesToHex(digest, .lower),
+    });
 }
 
 test "release is stable, immutable, and bound to the canonical asset URL and SHA-256" {
@@ -386,20 +417,34 @@ test "failed yt-dlp activation leaves the working version and reset selects the 
     defer directory.close();
 
     const working = "#!/bin/sh\nprintf '2026.11.23\\n'\n";
-    try installVerified(allocator, &env, directory, store.path, .first, "2026.11.23", working);
+    try installVerified(allocator, &env, directory, store, .first, "2026.11.23", working);
     const active = activePath(allocator, store, "2026.11.22") orelse return error.MissingTestUpdate;
     try std.testing.expectEqualStrings("yt-dlp-1", std.fs.path.basename(active));
     try std.testing.expect(activePath(allocator, store, "2026.11.23") == null);
 
     const wrong_version = "#!/bin/sh\nprintf '2026.11.24\\n'\n";
-    try std.testing.expectError(error.UpdateCannotLaunch, installVerified(allocator, &env, directory, store.path, .second, "2026.11.25", wrong_version));
+    try std.testing.expectError(error.UpdateCannotLaunch, installVerified(allocator, &env, directory, store, .second, "2026.11.25", wrong_version));
+    {
+        const runner = try store.lockRunner();
+        defer runner.close();
+        try std.testing.expectError(error.UpdateQueueActive, installVerified(allocator, &env, directory, store, .second, "2026.11.24", wrong_version));
+    }
     try std.testing.expectEqualStrings(active, activePath(allocator, store, "2026.11.22").?);
     try std.testing.expectEqualStrings(working, try directory.readFileAlloc(allocator, Slot.first.filename(), 256));
     try std.testing.expectError(error.FileNotFound, directory.statFile(Slot.second.filename()));
 
-    try installVerified(allocator, &env, directory, store.path, .second, "2026.11.24", wrong_version);
+    try installVerified(allocator, &env, directory, store, .second, "2026.11.24", wrong_version);
     try std.testing.expectEqualStrings("yt-dlp-2", std.fs.path.basename(activePath(allocator, store, "2026.11.22").?));
     try reset(store);
     try std.testing.expect(activePath(allocator, store, "2026.11.22") == null);
     try std.testing.expectEqualStrings(wrong_version, try directory.readFileAlloc(allocator, Slot.second.filename(), 256));
+
+    try installVerified(allocator, &env, directory, store, .first, "2026.11.23", working);
+    try std.testing.expectEqual(working.len, wrong_version.len);
+    const corrupt = try directory.createFile("corrupt", .{ .mode = 0o700 });
+    defer corrupt.close();
+    try corrupt.writeAll(wrong_version);
+    try corrupt.chmod(0o500);
+    try directory.rename("corrupt", Slot.first.filename());
+    try std.testing.expect(activePath(allocator, store, "2026.11.22") == null);
 }

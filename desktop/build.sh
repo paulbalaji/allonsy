@@ -53,6 +53,7 @@ zig build-exe src/desktop.zig -target native-macos.11.0 -lc -O ReleaseSafe \
 xcrun clang -fobjc-arc -mmacosx-version-min=11.0 -Wall -Wextra -Werror \
   -framework Cocoa -framework WebKit desktop/host.m -o "$bundle/Contents/MacOS/Allonsy"
 install -m 644 desktop/Info.plist "$bundle/Contents/Info.plist"
+install -m 644 LICENSE "$bundle/Contents/Resources/"
 install -m 644 desktop/index.html desktop/app.css desktop/app.js "$bundle/Contents/Resources"
 install -m 644 desktop/assets/* "$bundle/Contents/Resources"
 

@@ -31,11 +31,6 @@ rust-1.95.0-standard-library.html, extracted from:
 https://static.rust-lang.org/dist/rustc-1.95.0-aarch64-apple-darwin.tar.xz
 SHA-256: 149e85a285b6eba58eb6c8bdf7deb1b93763890598e62cb635a712e3a8454f04
 
-The upstream Rust standard library notices are in the accompanying
-rust-1.95.0-standard-library.html, extracted from:
-https://static.rust-lang.org/dist/rustc-1.95.0-aarch64-apple-darwin.tar.xz
-SHA-256: 149e85a285b6eba58eb6c8bdf7deb1b93763890598e62cb635a712e3a8454f04
-
 RUST PACKAGE INVENTORY
 
 Inflector 0.11.4

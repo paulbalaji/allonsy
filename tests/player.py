@@ -26,7 +26,7 @@ def expect_status(url, expected, **request):
         return response.headers, response.read()
 
 
-def exercise_player(engine, directory, host, *, base_env=None, helpers=None):
+def exercise_player(engine, directory, host, *, base_env=None, helpers=None, video_fixture=None):
     env = dict(os.environ if base_env is None else base_env, HOME=str(directory), XDG_STATE_HOME=str(directory))
     if os.name == "nt":
         env["LOCALAPPDATA"] = str(directory)
@@ -139,10 +139,16 @@ def exercise_player(engine, directory, host, *, base_env=None, helpers=None):
     video = directory / "fixture.mkv"
     subtitle = directory / "embedded.vtt"
     subtitle.write_bytes(captions)
+    if video_fixture is None:
+        video_input = ["-f", "lavfi", "-i", "testsrc2=size=160x90:rate=12:duration=1"]
+        video_codec = "libx264"
+    else:
+        video_input = ["-i", str(video_fixture)]
+        video_codec = "copy"
     subprocess.run([
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
-        "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=12:duration=1",
-        "-i", str(subtitle), "-c:v", "libx264", "-c:s", "srt", "-metadata:s:s:0", "language=eng", str(video),
+        *video_input, "-i", str(subtitle), "-c:v", video_codec,
+        "-c:s", "srt", "-metadata:s:s:0", "language=eng", str(video),
     ], check=True, timeout=15, env=env)
     original = video.read_bytes()
     id = import_file(video)

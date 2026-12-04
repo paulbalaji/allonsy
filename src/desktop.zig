@@ -156,6 +156,7 @@ pub fn main() void {
             error.BundledSetupUnavailable => "Reinstall Allonsy from the disk image to restore the bundled tools.",
             error.UpdateUnavailable => "Download engine updates are available in the packaged macOS app.",
             error.UpdateInProgress => "A download engine update is already running. Try again in a moment.",
+            error.UpdateQueueActive => "Wait for the download queue to finish, then check for the update again.",
             error.UpdateDirectoryNotPrivate => "Allonsy could not safely use the download engine update folder.",
             error.UpdateDownloadFailed => "Could not download the yt-dlp update. Check your connection and try again.",
             error.UnverifiedUpdate => "Allonsy could not verify the yt-dlp update.",
