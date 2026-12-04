@@ -37,18 +37,20 @@ pub fn registryPath(allocator: std.mem.Allocator, scope: RegistryPathScope) !?[]
         std.unicode.utf8ToUtf16LeStringLiteral("Environment");
     var buffer: [32_768]u16 = undefined;
     var bytes: win.DWORD = @sizeOf(@TypeOf(buffer));
+    var value_type: win.DWORD = 0;
     // RegGetValueW expands REG_EXPAND_SZ using the current process environment.
     const registry = win.advapi32;
     const status = registry.RegGetValueW(
         root,
         key,
         std.unicode.utf8ToUtf16LeStringLiteral("Path"),
-        registry.RRF.RT_REG_SZ | registry.RRF.RT_REG_EXPAND_SZ,
-        null,
+        registry.RRF.RT_ANY,
+        &value_type,
         &buffer,
         &bytes,
     );
-    if (status != 0 or bytes > @sizeOf(@TypeOf(buffer)) or bytes % @sizeOf(u16) != 0) return null;
+    if (status != 0 or (value_type != api.REG_SZ and value_type != api.REG_EXPAND_SZ) or
+        bytes > @sizeOf(@TypeOf(buffer)) or bytes % @sizeOf(u16) != 0) return null;
     return decodeRegistryPath(allocator, buffer[0 .. bytes / @sizeOf(u16)]);
 }
 

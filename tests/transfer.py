@@ -1,11 +1,13 @@
 """Exercise the one-file phone transfer against the desktop engine's LAN socket."""
 
+import ctypes
 import errno
 import json
 import os
 from pathlib import Path
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +35,53 @@ def expect_closed(host, port):
             last_error = error
         time.sleep(0.05)
     raise AssertionError(f"Phone transfer listener did not close at {host}:{port}") from last_error
+
+
+def windows_listeners():
+    # Windows can drop connection attempts to closed ports. Read the IPv4
+    # LISTEN table directly so a timeout cannot be mistaken for teardown.
+    get_table = ctypes.windll.iphlpapi.GetExtendedTcpTable
+    dword = ctypes.c_uint32
+    get_table.argtypes = [ctypes.c_void_p, ctypes.POINTER(dword), ctypes.c_int, dword, ctypes.c_int, dword]
+    get_table.restype = dword
+    size = dword()
+    buffer = None
+    for _ in range(4):
+        status = get_table(buffer, ctypes.byref(size), 0, socket.AF_INET, 3, 0)  # TCP_TABLE_OWNER_PID_LISTENER
+        if status == 0:
+            break
+        if status != 122:  # ERROR_INSUFFICIENT_BUFFER
+            raise ctypes.WinError(status)
+        buffer = ctypes.create_string_buffer(size.value)
+    else:
+        raise AssertionError("Windows TCP listener table kept changing size")
+    count, = struct.unpack_from("=I", buffer)
+    # MIB_TCPROW_OWNER_PID consists of six DWORD fields.
+    row = struct.Struct("=6I")
+    return {
+        (socket.inet_ntoa(struct.pack("=I", address)), socket.ntohs(port & 0xffff))
+        for _, address, port, _, _, _ in row.iter_unpack(buffer[4:4 + count * row.size])
+    }
+
+
+def share_listeners(share):
+    url = urlsplit(share["endpoint"])
+    return {(url.hostname, url.port), ("127.0.0.1", share["port"])}
+
+
+def expect_share_closed(share):
+    addresses = share_listeners(share)
+    if os.name != "nt":
+        for host, port in addresses:
+            expect_closed(host, port)
+        return
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        remaining = addresses & windows_listeners()
+        if not remaining:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"Phone transfer listeners stayed open at {remaining}")
 
 
 def exercise_transfer(engine, directory):
@@ -85,6 +134,8 @@ def exercise_transfer(engine, directory):
     assert re.fullmatch("/[a-f0-9]{32}", url.path) and re.fullmatch("[a-f0-9]{32}", share["stop_token"])
     assert url.path[1:] != share["stop_token"] and share["expires_in"] == 600
     try:
+        if os.name == "nt":
+            assert share_listeners(share) <= windows_listeners()
         headers, response = expect_status(endpoint, 200)
         assert response == contents and headers["Cache-Control"] == "no-store"
         assert headers["Content-Type"] == "application/octet-stream"
@@ -107,9 +158,7 @@ def exercise_transfer(engine, directory):
     finally:
         assert bridge("transfer_stop", port=share["port"], source=share["stop_token"])["ok"]
 
-    expect_closed("127.0.0.1", share["port"])
-    if os.name != "nt":
-        expect_closed(url.hostname, url.port)
+    expect_share_closed(share)
 
     # The share must also close if the desktop host exits without sending stop.
     owner = subprocess.run(
@@ -119,9 +168,7 @@ def exercise_transfer(engine, directory):
     )
     owned = json.loads(owner.stdout)
     assert owned["ok"], owned
-    # Loopback gives a deterministic refusal when the worker closes its two
-    # listeners. Probing a LAN port here can instead hit host firewall rules.
-    expect_closed("127.0.0.1", owned["data"]["port"])
+    expect_share_closed(owned["data"])
 
     missing = directory / "missing.mp4"
     missing_id = import_file(missing, b"removed after import")
