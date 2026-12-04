@@ -549,10 +549,10 @@ pub fn convertMp4(parent_allocator: Allocator, env: *const std.process.EnvMap, f
     }
 
     if (!hasConvertedFile(temporary)) return error.ConversionOutputMissing;
-    if (!publishConversion(temporary, destination)) {
-        if (std.fs.cwd().statFile(destination)) |_| return error.PathAlreadyExists else |_| {}
+    publishConversion(temporary, destination) catch |err| {
+        if (err == error.PathAlreadyExists) return err;
         return error.ConversionPublishFailed;
-    }
+    };
     return 0;
 }
 
@@ -600,25 +600,101 @@ fn isStandardH264Input(formats: []const u8) bool {
 
 extern "c" fn renamex_np(old: [*:0]const u8, new: [*:0]const u8, flags: c_uint) c_int;
 
-fn publishConversion(temporary: []const u8, destination: []const u8) bool {
+fn publishConversion(temporary: []const u8, destination: []const u8) !void {
     // Publish the finished encode atomically. A competing conversion or another
     // program can create the destination after the initial existence check.
     if (builtin.os.tag == .windows) {
         const win = std.os.windows;
-        const source = win.sliceToPrefixedFileW(null, temporary) catch return false;
-        const target = win.sliceToPrefixedFileW(null, destination) catch return false;
-        return win.kernel32.MoveFileExW(source.span().ptr, target.span().ptr, 0) != 0;
+        const source = try win.sliceToPrefixedFileW(null, temporary);
+        const target = try win.sliceToPrefixedFileW(null, destination);
+        if (win.kernel32.MoveFileExW(source.span().ptr, target.span().ptr, 0) != 0) return;
+        return switch (win.GetLastError()) {
+            .FILE_EXISTS, .ALREADY_EXISTS => error.PathAlreadyExists,
+            .NOT_SUPPORTED, .INVALID_FUNCTION, .NOT_SAME_DEVICE => copyConversionExclusively(temporary, destination),
+            .ACCESS_DENIED => if (std.fs.cwd().statFile(destination)) |_| error.PathAlreadyExists else |_| error.ConversionPublishFailed,
+            else => error.ConversionPublishFailed,
+        };
     }
-    const source = std.posix.toPosixPath(temporary) catch return false;
-    const target = std.posix.toPosixPath(destination) catch return false;
-    switch (builtin.os.tag) {
-        .macos => return renamex_np(&source, &target, 0x00000004) == 0, // RENAME_EXCL
-        .linux => {
+    const source = try std.posix.toPosixPath(temporary);
+    const target = try std.posix.toPosixPath(destination);
+    const status: std.posix.E = switch (builtin.os.tag) {
+        .macos => std.posix.errno(renamex_np(&source, &target, 0x00000004)), // RENAME_EXCL
+        .linux => blk: {
             const linux = std.os.linux;
-            return linux.renameat2(linux.AT.FDCWD, &source, linux.AT.FDCWD, &target, 1) == 0; // RENAME_NOREPLACE
+            break :blk linux.E.init(linux.renameat2(linux.AT.FDCWD, &source, linux.AT.FDCWD, &target, 1)); // RENAME_NOREPLACE
         },
-        else => return false,
+        else => .NOSYS,
+    };
+    switch (status) {
+        .SUCCESS => return,
+        .EXIST, .ISDIR, .NOTEMPTY => return error.PathAlreadyExists,
+        .INVAL, .NOSYS, .OPNOTSUPP, .XDEV => try publishConversionWithoutRename(&source, &target),
+        else => return error.ConversionPublishFailed,
     }
+}
+
+fn publishConversionWithoutRename(source: [*:0]const u8, target: [*:0]const u8) !void {
+    // A hard link is also atomic and does not overwrite the destination. The
+    // caller's staging cleanup removes the original name after publication.
+    switch (std.posix.errno(std.c.link(source, target))) {
+        .SUCCESS => return,
+        .EXIST => return error.PathAlreadyExists,
+        .PERM, .INVAL, .MLINK, .OPNOTSUPP, .NOSYS, .XDEV => try copyConversionExclusively(std.mem.span(source), std.mem.span(target)),
+        else => return error.ConversionPublishFailed,
+    }
+}
+
+fn copyConversionExclusively(temporary: []const u8, destination: []const u8) !void {
+    const source = try std.fs.openFileAbsolute(temporary, .{});
+    defer source.close();
+    const info = try source.stat();
+    const output = try std.fs.createFileAbsolute(destination, .{ .exclusive = true, .mode = info.mode });
+    const inode = if (output.stat()) |stat| stat.inode else |_| 0;
+    var complete = false;
+    defer {
+        output.close();
+        if (!complete and inode != 0) {
+            // Only remove the partial copy if its name still identifies our file.
+            if (std.fs.cwd().statFile(destination)) |stat| {
+                if (stat.kind == .file and stat.inode == inode) std.fs.deleteFileAbsolute(destination) catch {};
+            } else |_| {}
+        }
+    }
+    var remaining = info.size;
+    var buffer: [64 * 1024]u8 = undefined;
+    while (remaining > 0) {
+        const count = try source.read(buffer[0..@min(remaining, buffer.len)]);
+        if (count == 0) return error.ConversionOutputMissing;
+        try output.writeAll(buffer[0..count]);
+        remaining -= count;
+    }
+    complete = true;
+}
+
+test "MP4 publish fallbacks preserve complete output without overwriting" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    var fixture = std.testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const directory = try fixture.dir.realpathAlloc(allocator, ".");
+    const temporary = try std.fs.path.join(allocator, &.{ directory, "staged.mp4" });
+    const linked = try std.fs.path.join(allocator, &.{ directory, "linked.mp4" });
+    const copied = try std.fs.path.join(allocator, &.{ directory, "copied.mp4" });
+    const staged = "Video contents";
+    try fixture.dir.writeFile(.{ .sub_path = "staged.mp4", .data = staged });
+
+    const source = try std.posix.toPosixPath(temporary);
+    const target = try std.posix.toPosixPath(linked);
+    try publishConversionWithoutRename(&source, &target);
+    try std.testing.expectEqualStrings(staged, try fixture.dir.readFileAlloc(allocator, "linked.mp4", 64));
+    try std.testing.expectError(error.PathAlreadyExists, publishConversionWithoutRename(&source, &target));
+
+    try copyConversionExclusively(temporary, copied);
+    try std.testing.expectEqualStrings(staged, try fixture.dir.readFileAlloc(allocator, "copied.mp4", 64));
+    try std.testing.expectError(error.PathAlreadyExists, copyConversionExclusively(temporary, copied));
+    try std.testing.expectEqualStrings(staged, try fixture.dir.readFileAlloc(allocator, "staged.mp4", 64));
 }
 
 test "a failed MP4 conversion leaves the filename available for retry" {
