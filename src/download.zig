@@ -648,18 +648,9 @@ fn copyConversionExclusively(temporary: []const u8, destination: []const u8) !vo
     const source = try std.fs.openFileAbsolute(temporary, .{});
     defer source.close();
     const info = try source.stat();
-    const output = try std.fs.createFileAbsolute(destination, .{ .exclusive = true, .mode = info.mode });
-    const inode = if (output.stat()) |stat| stat.inode else |_| 0;
-    var complete = false;
-    defer {
-        output.close();
-        if (!complete and inode != 0) {
-            // Only remove the partial copy if its name still identifies our file.
-            if (std.fs.cwd().statFile(destination)) |stat| {
-                if (stat.kind == .file and stat.inode == inode) std.fs.deleteFileAbsolute(destination) catch {};
-            } else |_| {}
-        }
-    }
+    const output = try std.fs.createFileAbsolute(destination, .{ .exclusive = true, .mode = info.mode, .read = builtin.os.tag == .windows });
+    defer output.close();
+    errdefer discardFailedConversionCopy(output, destination);
     var remaining = info.size;
     var buffer: [64 * 1024]u8 = undefined;
     while (remaining > 0) {
@@ -668,7 +659,43 @@ fn copyConversionExclusively(temporary: []const u8, destination: []const u8) !vo
         try output.writeAll(buffer[0..count]);
         remaining -= count;
     }
-    complete = true;
+}
+
+fn discardFailedConversionCopy(output: std.fs.File, destination: []const u8) void {
+    // Some filesystems assign a new identity when the first data clusters are
+    // allocated. Compare after the failure while the original handle is open.
+    if (builtin.os.tag == .windows) {
+        const opened = output.stat() catch return;
+        const named = std.fs.cwd().statFile(destination) catch return;
+        if (opened.inode == 0 or opened.inode != named.inode or opened.size != named.size or named.kind != .file) return;
+    } else {
+        const opened = std.posix.fstat(output.handle) catch return;
+        const named = std.posix.fstatat(std.posix.AT.FDCWD, destination, std.posix.AT.SYMLINK_NOFOLLOW) catch return;
+        if (opened.ino == 0 or opened.ino != named.ino or opened.dev != named.dev) return;
+    }
+    std.fs.deleteFileAbsolute(destination) catch {};
+}
+
+test "MP4 copy rollback leaves a replacement destination untouched" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    var fixture = std.testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const directory = try fixture.dir.realpathAlloc(allocator, ".");
+    const destination = try std.fs.path.join(allocator, &.{ directory, "target.mp4" });
+    const moved = try std.fs.path.join(allocator, &.{ directory, "moved.mp4" });
+    const output = try fixture.dir.createFile("target.mp4", .{ .exclusive = true });
+    defer output.close();
+    try output.writeAll("Partial output");
+    try fixture.dir.rename("target.mp4", "moved.mp4");
+    try fixture.dir.writeFile(.{ .sub_path = "target.mp4", .data = "Existing replacement" });
+
+    discardFailedConversionCopy(output, destination);
+    try std.testing.expectEqualStrings("Existing replacement", try fixture.dir.readFileAlloc(allocator, "target.mp4", 64));
+    discardFailedConversionCopy(output, moved);
+    try std.testing.expectError(error.FileNotFound, fixture.dir.statFile("moved.mp4"));
 }
 
 test "MP4 publish fallbacks preserve complete output without overwriting" {

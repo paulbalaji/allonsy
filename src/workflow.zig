@@ -1058,7 +1058,7 @@ pub const App = struct {
 
     pub fn restoreMovedBackup(self: App, filename: []const u8, old: []const u8, new: []const u8) !void {
         if (!fs.path.isAbsolutePosix(old) and !fs.path.isAbsoluteWindows(old)) {
-            return self.report("Use the original absolute media folder for OLD_ROOT", .{});
+            return self.report("Enter the original absolute media folder from the backup.", .{});
         }
         try self.restoreBackup(filename, .{
             .old = old,
@@ -1134,7 +1134,7 @@ pub const App = struct {
                 };
             }
         }
-        if (move != null and !moved) return self.report("No library paths matched OLD_ROOT. Use the original absolute folder shown in the backup.", .{});
+        if (move != null and !moved) return self.report("No library paths matched the original folder. Use the absolute folder shown in the backup.", .{});
         for (payload.subscriptions) |saved| {
             var entry = saved.subscription;
             if (entry.name.len == 0 or entry.source.len == 0 or entry.every_hours == 0 or
