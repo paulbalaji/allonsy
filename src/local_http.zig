@@ -53,7 +53,7 @@ fn parseRange(value: []const u8, size: u64) ?Range {
     return .{ .first = first, .last = @min(last, size - 1) };
 }
 
-pub fn sendFile(request: *std.http.Server.Request, file: std.fs.File, size: u64, extra_headers: []const std.http.Header, stopping: *const std.atomic.Value(bool)) !void {
+pub fn sendFile(request: *std.http.Server.Request, file: std.fs.File, size: u64, extra_headers: anytype, stopping: *const std.atomic.Value(bool)) !void {
     var headers = request.iterateHeaders();
     var range_header: ?[]const u8 = null;
     while (headers.next()) |header| {
@@ -63,30 +63,21 @@ pub fn sendFile(request: *std.http.Server.Request, file: std.fs.File, size: u64,
         }
     }
     var range_value: [128]u8 = undefined;
-    var response_headers: [16]std.http.Header = undefined;
-    @memcpy(response_headers[0..extra_headers.len], extra_headers);
-    var header_count = extra_headers.len;
-    response_headers[header_count] = .{ .name = "Accept-Ranges", .value = "bytes" };
-    header_count += 1;
+    const response_headers = extra_headers ++ [_]std.http.Header{.{ .name = "Accept-Ranges", .value = "bytes" }};
     const range: Range = if (range_header) |value| parseRange(value, size) orelse {
         const content_range = try std.fmt.bufPrint(&range_value, "bytes */{d}", .{size});
-        response_headers[header_count] = .{ .name = "Content-Range", .value = content_range };
-        header_count += 1;
         try request.respond("", .{
             .status = .range_not_satisfiable,
             .keep_alive = false,
-            .extra_headers = response_headers[0..header_count],
+            .extra_headers = &(extra_headers ++ [_]std.http.Header{.{ .name = "Content-Range", .value = content_range }}),
         });
         return;
     } else .{ .first = 0, .last = size -| 1 };
     const partial = range_header != null;
-    if (partial) {
-        response_headers[header_count] = .{
-            .name = "Content-Range",
-            .value = try std.fmt.bufPrint(&range_value, "bytes {d}-{d}/{d}", .{ range.first, range.last, size }),
-        };
-        header_count += 1;
-    }
+    const partial_headers = response_headers ++ [_]std.http.Header{.{
+        .name = "Content-Range",
+        .value = if (partial) try std.fmt.bufPrint(&range_value, "bytes {d}-{d}/{d}", .{ range.first, range.last, size }) else "",
+    }};
     var body_buffer: [4096]u8 = undefined;
     const length = if (size == 0) 0 else range.last - range.first + 1;
     var body = try request.respondStreaming(&body_buffer, .{
@@ -94,7 +85,7 @@ pub fn sendFile(request: *std.http.Server.Request, file: std.fs.File, size: u64,
         .respond_options = .{
             .status = if (partial) .partial_content else .ok,
             .keep_alive = false,
-            .extra_headers = response_headers[0..header_count],
+            .extra_headers = if (partial) &partial_headers else &response_headers,
         },
     });
     if (request.head.method == .HEAD) return body.http_protocol_output.flush();

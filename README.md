@@ -22,13 +22,15 @@ also has portable desktop and CLI archives and SHA-256 checksums.
 | Linux x86-64 | [Archive](https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-linux-x86_64.tar.gz) | Extract the archive, install WebKitGTK 4.1 (2.40 or later), then open `Allonsy/Allonsy` |
 
 If **Set up download tools** appears, select **Install download tools**. On macOS
-this uses [Homebrew](https://brew.sh/). On Windows it uses [WinGet](https://learn.microsoft.com/windows/package-manager/winget/).
+this uses [Homebrew](https://docs.brew.sh/Installation), which offers a graphical
+installer for Apple Silicon. On Windows it uses [WinGet](https://learn.microsoft.com/windows/package-manager/winget/).
 On Linux, install yt-dlp, FFmpeg (with ffprobe), and Deno through your package
 manager or from their publishers, then select **Check again**.
 
 The public macOS builds lack Developer ID signing and notarization. Windows
 builds lack Authenticode signing. Your system may prompt for approval before
-opening a download. Verify the release checksum first.
+opening a download. Verify the release checksum first. On macOS, follow Apple's
+[Open Anyway instructions](https://support.apple.com/en-us/102445) if prompted.
 
 Paste a video URL into **Downloads**, add it to the queue, then select **Run queue**.
 Completed files appear in **Library**. Use the CLI and desktop app from the same

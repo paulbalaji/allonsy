@@ -87,7 +87,7 @@ pub fn install(app: App) !Status {
 
 pub fn openGuide(app: App) !void {
     const url = switch (builtin.os.tag) {
-        .macos => "https://brew.sh/",
+        .macos => "https://docs.brew.sh/Installation",
         .windows => "https://learn.microsoft.com/windows/package-manager/winget/",
         else => "https://allonsy.download/#install",
     };

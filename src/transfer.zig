@@ -334,7 +334,7 @@ fn handleRequest(session: *Session, stream: std.net.Stream, control: bool) !bool
         .{ .name = "Content-Type", .value = "application/octet-stream" },
         .{ .name = "Content-Disposition", .value = session.disposition },
     };
-    try local_http.sendFile(&request, session.file, try session.file.getEndPos(), &headers, &session.stopping);
+    try local_http.sendFile(&request, session.file, try session.file.getEndPos(), headers, &session.stopping);
     return false;
 }
 
@@ -358,12 +358,14 @@ test "phone transfer only selects private LAN addresses" {
 }
 
 test "phone transfer times out even without a request" {
-    const address = std.net.Address.initIp4(loopback, 0);
-    var server = try address.listen(.{});
-    errdefer server.deinit();
-    var control = try address.listen(.{});
     const owner = try Owner.open(try Owner.parentId());
     defer owner.close();
+    const address = std.net.Address.initIp4(loopback, 0);
+    var server = try address.listen(.{});
+    var control = address.listen(.{}) catch |err| {
+        server.deinit();
+        return err;
+    };
     var session: Session = undefined;
     session.stopping = .init(false);
     session.clients = .init(0);

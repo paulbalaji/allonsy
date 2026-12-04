@@ -515,5 +515,5 @@ fn authorize(session: *const Session, request: *const std.http.Server.Request) ?
 
 fn sendFile(session: *Session, request: *std.http.Server.Request, file: std.fs.File, mime: []const u8, headers: CorsHeaders) !void {
     const response_headers = headers ++ [_]std.http.Header{.{ .name = "Content-Type", .value = mime }};
-    try local_http.sendFile(request, file, try file.getEndPos(), &response_headers, &session.stopping);
+    try local_http.sendFile(request, file, try file.getEndPos(), response_headers, &session.stopping);
 }

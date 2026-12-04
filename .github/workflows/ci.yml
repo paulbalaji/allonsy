@@ -175,6 +175,8 @@ jobs:
           Join-Path $env:RUNNER_TEMP "$name/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Test Windows queue and shared state
         run: |
+          zig test -target x86_64-windows-gnu -lc src/windows.zig
+          zig test -target x86_64-windows-gnu -lc src/desktop.zig
           $env:ALLONSY_TEST_FFPROBE = '1'
           python tests/desktop.py zig-out/bin/allonsy.exe zig-out/Allonsy/allonsy-engine.exe
           python tests/windows.py zig-out/bin/allonsy.exe zig-out/Allonsy/allonsy-engine.exe zig-out/windows-downloader.exe

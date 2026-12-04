@@ -125,6 +125,13 @@ fn requireProgram(
             if (isExecutable(executable)) return executable;
             allocator.free(executable);
         }
+        // If WinGet cannot create a link, it adds the package directory to
+        // persistent PATH. Read it without changing the running app's environment.
+        for ([_]windows.RegistryPathScope{ .machine, .user }) |scope| {
+            const current = try windows.registryPath(allocator, scope) orelse continue;
+            defer allocator.free(current);
+            if (try findExecutable(allocator, name, &.{}, current)) |executable| return executable;
+        }
     }
     try stderr.print("Missing required program: {s}. {s}\n", .{
         name,
