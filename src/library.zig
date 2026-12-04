@@ -91,6 +91,7 @@ fn languageMatches(tag: []const u8, requested: []const u8) bool {
 pub fn searchEmbedded(
     allocator: Allocator,
     env: *const std.process.EnvMap,
+    bundled: ?download.BundledTools,
     diagnostics: *std.Io.Writer,
     store: state.Store,
     items: []const state.Media,
@@ -122,8 +123,8 @@ pub fn searchEmbedded(
         const scratch = arena.allocator();
         const probe_time = @min(time_limit -| scan.read(), download.media_probe_timeout);
         if (probe_time == 0) break;
-        const parsed = probeSubtitleTracks(scratch, env, diagnostics, cache, observed, probe_time) catch |err| switch (err) {
-            error.MissingProgram => return err,
+        const parsed = probeSubtitleTracks(scratch, env, bundled, diagnostics, cache, observed, probe_time) catch |err| switch (err) {
+            error.MissingProgram, error.MissingBundledProgram => return err,
             else => continue,
         };
         for (parsed.streams) |track| {
@@ -137,8 +138,8 @@ pub fn searchEmbedded(
             defer track_arena.deinit();
             const extract_time = @min(time_limit -| scan.read(), download.media_probe_timeout);
             if (extract_time == 0) break :scan_files;
-            const caption = embeddedCaption(track_arena.allocator(), allocator, env, diagnostics, &ffmpeg, cache, observed, index, extract_time) catch |err| switch (err) {
-                error.MissingProgram => return err,
+            const caption = embeddedCaption(track_arena.allocator(), allocator, env, bundled, diagnostics, &ffmpeg, cache, observed, index, extract_time) catch |err| switch (err) {
+                error.MissingProgram, error.MissingBundledProgram => return err,
                 else => continue,
             };
             const seconds = findCaption(caption, phrase) orelse continue;
@@ -171,6 +172,7 @@ const text_codecs = [_][]const u8{ "subrip", "ass", "ssa", "webvtt", "text", "mo
 fn probeSubtitleTracks(
     allocator: Allocator,
     env: *const std.process.EnvMap,
+    bundled: ?download.BundledTools,
     diagnostics: *std.Io.Writer,
     cache: ?caption_cache.Cache,
     observed: ObservedFile,
@@ -184,7 +186,7 @@ fn probeSubtitleTracks(
             } else |_| {}
         }
     }
-    const metadata = try download.probeMedia(allocator, env, diagnostics, observed.item.path, timeout);
+    const metadata = try download.probeMedia(allocator, env, bundled, diagnostics, observed.item.path, timeout);
     const parsed = try std.json.parseFromSliceLeaky(Probe, allocator, metadata, .{ .ignore_unknown_fields = true });
     if (!observed.isCurrent()) return error.FileChanged;
     if (cache) |value| value.put(allocator, cache_key, metadata) catch {};
@@ -195,6 +197,7 @@ fn embeddedCaption(
     scratch: Allocator,
     allocator: Allocator,
     env: *const std.process.EnvMap,
+    bundled: ?download.BundledTools,
     diagnostics: *std.Io.Writer,
     ffmpeg: *?[]const u8,
     cache: ?caption_cache.Cache,
@@ -206,7 +209,7 @@ fn embeddedCaption(
     if (cache) |value| {
         if (value.get(scratch, cache_key, 4 * 1024 * 1024)) |captions| return captions;
     }
-    const executable = ffmpeg.* orelse try download.findFfmpeg(allocator, env, diagnostics);
+    const executable = ffmpeg.* orelse if (bundled) |tools| try tools.find(allocator, "ffmpeg", diagnostics) else try download.findFfmpeg(allocator, env, diagnostics);
     ffmpeg.* = executable;
     const captions = try download.extractSubtitle(scratch, env, executable, observed.item.path, stream, timeout);
     if (!observed.isCurrent()) return error.FileChanged;

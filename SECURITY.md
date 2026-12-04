@@ -2,8 +2,10 @@
 
 ## Supported versions
 
-Security fixes are made on the latest `main` branch. Allonsy also installs
-current upstream dependencies, so rerun `./install.sh` when updating.
+Security fixes are made on the latest `main` branch. The packaged macOS app
+can update yt-dlp from **Downloads** → **Download engine**. Update the app to
+receive changes to bundled FFmpeg, ffprobe, and Deno. For the source CLI,
+rerun `./install.sh` to update its dependencies.
 
 ## Reporting a vulnerability
 

@@ -106,7 +106,7 @@ const Session = struct {
         }
 
         var diagnostics: std.Io.Writer.Discarding = .init(&.{});
-        const ffmpeg = download.findFfmpeg(arena, self.app.env, &diagnostics.writer) catch return error.PreviewFfmpegMissing;
+        const ffmpeg = self.app.findFfmpeg(arena, &diagnostics.writer) catch return error.PreviewFfmpegMissing;
         const full_dir = try self.prepareDirectory();
 
         const target = self.target;
@@ -265,7 +265,7 @@ const Session = struct {
         }
         if (self.thumbnail_attempts >= 24) return null;
         var diagnostics: std.Io.Writer.Discarding = .init(&.{});
-        const ffmpeg = download.findFfmpeg(allocator, self.app.env, &diagnostics.writer) catch return null;
+        const ffmpeg = self.app.findFfmpeg(allocator, &diagnostics.writer) catch return null;
         self.thumbnail_attempts += 1;
         const args: []const []const u8 = &.{
             ffmpeg,            "-hide_banner",         "-loglevel",           "error",                                              "-nostdin", "-y",

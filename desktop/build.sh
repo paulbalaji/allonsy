@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+bundle_tools=false
+if [[ $# == 1 && $1 == --bundle-tools ]]; then
+  bundle_tools=true
+elif [[ $# != 0 ]]; then
+  echo 'Usage: build.sh [--bundle-tools]' >&2
+  exit 2
+fi
+
 cd -- "$(dirname -- "$0")/.."
 mkdir -p zig-out
 stage=$(mktemp -d "$PWD/zig-out/.desktop.XXXXXX")
 trap 'rm -r -- "$stage"' EXIT
 
 if [[ $(uname -s) == Linux ]]; then
+  if "$bundle_tools"; then
+    echo 'Bundled download tools are available in the macOS build.' >&2
+    exit 2
+  fi
   if ! pkg-config --atleast-version=2.40 webkit2gtk-4.1; then
     echo 'Install the WebKitGTK 4.1 development files (2.40 or later).' >&2
     exit 1
@@ -41,8 +53,17 @@ zig build-exe src/desktop.zig -target native-macos.11.0 -lc -O ReleaseSafe \
 xcrun clang -fobjc-arc -mmacosx-version-min=11.0 -Wall -Wextra -Werror \
   -framework Cocoa -framework WebKit desktop/host.m -o "$bundle/Contents/MacOS/Allonsy"
 install -m 644 desktop/Info.plist "$bundle/Contents/Info.plist"
+install -m 644 LICENSE "$bundle/Contents/Resources/"
 install -m 644 desktop/index.html desktop/app.css desktop/app.js "$bundle/Contents/Resources"
 install -m 644 desktop/assets/* "$bundle/Contents/Resources"
+
+if "$bundle_tools"; then
+  helpers="$bundle/Contents/Helpers"
+  resources="$bundle/Contents/Resources"
+  mkdir -p "$helpers" "$resources/ThirdParty"
+  bash desktop/stage-macos-tools.sh "$helpers" "$resources"
+  bash desktop/build-macos-ffmpeg.sh "$helpers" "$resources/ThirdParty/FFmpeg" "$PWD/zig-out/macos-ffmpeg-source"
+fi
 
 iconset="$stage/Allonsy.iconset"
 mkdir -p "$iconset"

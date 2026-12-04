@@ -10,6 +10,7 @@ test {
     _ = player;
     _ = setup;
     _ = transfer;
+    if (builtin.os.tag == .macos) _ = @import("ytdlp_update.zig");
 }
 const state = @import("state.zig");
 const App = @import("workflow.zig").App;
@@ -20,6 +21,8 @@ const Request = struct {
         setup_status,
         setup_install,
         setup_guide,
+        ytdlp_update,
+        ytdlp_reset,
         inspect,
         inspect_playlist,
         enqueue,
@@ -150,6 +153,14 @@ pub fn main() void {
             error.TransferFileUnavailable => "This library file has moved or cannot be shared.",
             error.SetupInProgress => "Another Allonsy window is already installing download tools.",
             error.SetupManagerUnavailable => "Set up Homebrew or WinGet first, then check again.",
+            error.BundledSetupUnavailable => "Reinstall Allonsy from the disk image to restore the bundled tools.",
+            error.UpdateUnavailable => "Download engine updates are available in the packaged macOS app.",
+            error.UpdateInProgress => "A download engine update is already running. Try again in a moment.",
+            error.UpdateQueueActive => "Wait for the download queue to finish, then check for the update again.",
+            error.UpdateDirectoryNotPrivate => "Allonsy could not safely use the download engine update folder.",
+            error.UpdateDownloadFailed => "Could not download the yt-dlp update. Check your connection and try again.",
+            error.UnverifiedUpdate => "Allonsy could not verify the yt-dlp update.",
+            error.UpdateCannotLaunch => "The yt-dlp update could not run on this Mac.",
             error.OpenSetupGuideFailed => "The setup guide could not be opened.",
             error.OperationFailed => "The operation failed.",
             else => @errorName(err),
@@ -174,6 +185,7 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var app = try App.init(allocator, &env, home, &discard.writer, diagnostics);
     defer app.store.close();
+    if (builtin.os.tag == .macos) app.bundled = try bundledTools(allocator);
     app.live_output = false;
 
     if (worker == .player) {
@@ -197,8 +209,21 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
         .setup_status => try respond(output, try setup.status(app)),
         .setup_install => try respond(output, try setup.install(app)),
         .setup_guide => {
+            if (app.bundled != null) return error.BundledSetupUnavailable;
             try setup.openGuide(app);
             try respond(output, null);
+        },
+        .ytdlp_update, .ytdlp_reset => {
+            if (builtin.os.tag != .macos) return error.UpdateUnavailable;
+            const bundle = app.bundled orelse return error.UpdateUnavailable;
+            const version = bundle.yt_dlp_version orelse return error.UpdateUnavailable;
+            const updater = @import("ytdlp_update.zig");
+            if (request.op == .ytdlp_update) {
+                try respond(output, try updater.update(allocator, &env, app.store, version));
+            } else {
+                try updater.reset(app.store);
+                try respond(output, .{ .version = version });
+            }
         },
         .library_metrics => try respond(output, try app.libraryMetrics()),
         .library_dates => try respond(output, try app.libraryDates()),
@@ -221,7 +246,7 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
             const source = try required(request.source, error.MissingSource);
             var options = try app.inspectionOptions(source, request.profile, request.options);
             options.inspection = if (request.op == .inspect_playlist) .playlist else .details;
-            const programs = try download.findPrograms(app.allocator, app.env, app.home, app.stderr);
+            const programs = try app.findPrograms();
             const result = try download.inspect(app.allocator, app.env, programs, source, options);
             try checkInspection(app, result);
             if (request.op == .inspect_playlist) {
@@ -259,6 +284,30 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
             try respond(output, .{});
         },
     }
+}
+
+fn bundledTools(allocator: std.mem.Allocator) !?download.BundledTools {
+    const executable = try std.fs.selfExePathAlloc(allocator);
+    defer allocator.free(executable);
+    const macos = std.fs.path.dirname(executable) orelse return null;
+    const contents = std.fs.path.dirname(macos) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(macos), "MacOS") or
+        !std.mem.eql(u8, std.fs.path.basename(contents), "Contents")) return null;
+    var directory = try std.fs.openDirAbsolute(contents, .{});
+    defer directory.close();
+    const version_file = "Resources/yt-dlp-version";
+    const raw = directory.readFileAlloc(allocator, version_file, 64) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            directory.access("Helpers", .{}) catch |missing| if (missing == error.FileNotFound) return null;
+            break :blk "";
+        },
+        else => "",
+    };
+    const version = std.mem.trim(u8, raw, "\r\n");
+    return .{
+        .directory = try std.fs.path.join(allocator, &.{ contents, "Helpers" }),
+        .yt_dlp_version = if (@import("ytdlp_update.zig").versionOrder(version) != null) version else null,
+    };
 }
 
 fn act(app: App, request: Request) !void {

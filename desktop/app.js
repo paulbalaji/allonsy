@@ -1648,12 +1648,17 @@ window.setInterval(checkForUpdates, 1500);
 function showDownloadTools(result, justInstalled = false) {
   const panel = $("#download-setup");
   const help = $("#download-setup-help");
+  const bundled = result.bundled_tools;
+  $("#download-engine").hidden = !result.bundled_yt_dlp;
   panel.hidden = result.missing.length === 0;
   if (panel.hidden) return;
+  $("#download-setup-title").textContent = bundled ? "Repair download tools" : "Set up download tools";
   $("#download-setup-status").textContent = `Missing ${result.missing.join(", ")}.`;
   $("#setup-install").hidden = !result.manager_available;
-  $("#setup-guide").hidden = result.manager_available;
-  if (justInstalled) {
+  $("#setup-guide").hidden = bundled || result.manager_available;
+  if (bundled) {
+    help.textContent = "Reinstall Allonsy from the disk image to restore the bundled tools.";
+  } else if (justInstalled) {
     help.textContent = "Reopen Allonsy if your package manager has just updated your environment.";
   } else if (result.platform === "macos") {
     help.textContent = result.manager_available ? "Allonsy uses Homebrew to install missing packages and reuses the tools already available." : "Install Homebrew, then check again.";
@@ -1715,4 +1720,25 @@ $("#setup-guide").addEventListener("click", async () => {
     failure.hidden = false;
   }
 });
+
+async function changeDownloadEngine(operation) {
+  const update = $("#update-ytdlp");
+  const reset = $("#reset-ytdlp");
+  const status = $("#download-engine-status");
+  update.disabled = reset.disabled = true;
+  status.textContent = operation === "ytdlp_update" ? "Checking for a verified yt-dlp update…" : "Switching to bundled yt-dlp…";
+  try {
+    const result = await request(operation);
+    if (operation === "ytdlp_reset") status.textContent = `Using bundled yt-dlp ${result.version}.`;
+    else if (result.status === "updated") status.textContent = `Updated to yt-dlp ${result.version}.`;
+    else status.textContent = `yt-dlp ${result.version} is current.`;
+  } catch (error) {
+    status.textContent = error.message ?? String(error);
+  } finally {
+    update.disabled = reset.disabled = false;
+  }
+}
+
+$("#update-ytdlp").addEventListener("click", () => changeDownloadEngine("ytdlp_update"));
+$("#reset-ytdlp").addEventListener("click", () => changeDownloadEngine("ytdlp_reset"));
 checkDownloadTools();

@@ -121,6 +121,14 @@
         <div class="section-heading"><h2 id="log-title" tabindex="-1">Download log</h2><div class="actions"><button id="refresh-log">Refresh log</button><button id="close-log">Close</button></div></div>
         <pre id="log-lines" tabindex="0"></pre>
       </section>
+      <details id="download-engine" class="panel auxiliary" hidden>
+        <summary>Download engine</summary>
+        <p id="download-engine-status" role="status"></p>
+        <div class="actions">
+          <button id="update-ytdlp" type="button">Check for yt-dlp update</button>
+          <button id="reset-ytdlp" type="button">Use bundled yt-dlp</button>
+        </div>
+      </details>
     </section>
 
     <section class="page" id="library" hidden>
