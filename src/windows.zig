@@ -6,6 +6,24 @@ const api = @cImport({
     @cInclude("shellapi.h");
 });
 
+pub fn longLocalPath(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    if (path.len < 3 or !std.ascii.isAlphabetic(path[0]) or path[1] != ':' or
+        !std.fs.path.isSep(path[2]) or std.mem.indexOfScalar(u8, path, 0) != null) return null;
+    const normalized = std.fs.path.resolveWindows(allocator, &.{path}) catch return null;
+    defer allocator.free(normalized);
+    const prefixed = std.fmt.allocPrint(allocator, "\\\\?\\{s}", .{normalized}) catch return null;
+    defer allocator.free(prefixed);
+    const wide = std.unicode.wtf8ToWtf16LeAllocZ(allocator, prefixed) catch return null;
+    defer allocator.free(wide);
+    var buffer: [win.PATH_MAX_WIDE]u16 = undefined;
+    const len = api.GetLongPathNameW(wide.ptr, &buffer, buffer.len);
+    if (len == 0 or len >= buffer.len) return null;
+    const long = buffer[0..len];
+    const extended = std.unicode.utf8ToUtf16LeStringLiteral("\\\\?\\");
+    const plain = if (std.mem.startsWith(u16, long, extended)) long[extended.len..] else long;
+    return std.unicode.wtf16LeToWtf8Alloc(allocator, plain) catch null;
+}
+
 pub const RegistryPathScope = enum { machine, user };
 
 pub fn registryPath(allocator: std.mem.Allocator, scope: RegistryPathScope) !?[]u8 {

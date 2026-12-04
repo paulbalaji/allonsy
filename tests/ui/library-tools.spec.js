@@ -22,6 +22,27 @@ test("portable backup includes playback by choice and restores relocated media",
   expect(desktop.calls).toContainEqual({ op: "backup_restore", source: "/fixture/backup.json", old_root: "/fixture/old", new_root: "/fixture/new" });
 });
 
+test("failed restore keeps its source and can be retried", async ({ page, desktop }) => {
+  desktop.handlers.set("choose_file", () => "/fixture/backup.json");
+  let failRestore;
+  desktop.handlers.set("backup_restore", () => new Promise((_, reject) => { failRestore = reject; }));
+  await page.getByRole("button", { name: "Profiles", exact: true }).click();
+  const opener = page.getByRole("button", { name: "Restore backup", exact: true });
+  await opener.click();
+  await page.getByRole("button", { name: "Restore", exact: true }).click();
+  await expect(opener).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Restoring…", exact: true })).toBeDisabled();
+  await expect.poll(() => typeof failRestore).toBe("function");
+  failRestore(new Error("Could not read backup."));
+  await expect(page.getByText("Could not read backup.")).toBeVisible();
+  await expect(page.getByText("backup.json", { exact: true })).toBeVisible();
+  desktop.handlers.set("backup_restore", () => null);
+  await page.getByRole("button", { name: "Restore", exact: true }).click();
+  await expect(page.getByText("Backup entries added.")).toBeVisible();
+  await expect(opener).toBeFocused();
+});
+
 test("scans indexed files and shows metadata only when requested", async ({ page, desktop }) => {
   desktop.state.media.push(
     { id: 8, path: "/fixture/Movies/Field recording.mkv", tags: ["Coast"] },

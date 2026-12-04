@@ -27,3 +27,29 @@ test("setup guide is available before Homebrew and after installing it users can
   await setup.getByRole("button", { name: "Check again" }).click();
   await expect(setup.getByRole("button", { name: "Install download tools" })).toBeVisible();
 });
+
+test("setup recovers from an unavailable first check and a partial installation", async ({ page, desktop }) => {
+  let state = "unavailable";
+  desktop.handlers.set("setup_status", () => {
+    if (state === "unavailable") throw new Error("The tool check timed out.");
+    return { platform: "macos", manager_available: true, missing: state === "partial" ? ["Deno"] : ["FFmpeg", "Deno"] };
+  });
+  desktop.handlers.set("setup_install", () => {
+    if (state === "partial") return { platform: "macos", manager_available: true, missing: [] };
+    state = "partial";
+    throw new Error("Could not install Deno.");
+  });
+  await page.reload();
+  const setup = page.getByRole("region", { name: "Set up download tools" });
+  await expect(setup.getByRole("alert")).toHaveText("The tool check timed out.");
+  state = "available";
+  await setup.getByRole("button", { name: "Check again" }).click();
+  await expect(setup.getByRole("status")).toHaveText("Missing FFmpeg, Deno.");
+  await expect(setup.getByRole("alert")).toBeHidden();
+  await setup.getByRole("button", { name: "Install download tools" }).click();
+  await expect(setup.getByRole("alert")).toHaveText("Could not install Deno.");
+  await expect(setup.getByRole("status")).toHaveText("Missing Deno.");
+  await setup.getByRole("button", { name: "Install download tools" }).click();
+  await expect(setup).toBeHidden();
+  await expect(page.getByText("Download tools are ready.")).toBeVisible();
+});

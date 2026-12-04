@@ -144,14 +144,22 @@ fn requireProgram(
 fn findExecutable(
     allocator: Allocator,
     name: []const u8,
-    preferred: []const []const u8,
+    fallbacks: []const []const u8,
     search_path: ?[]const u8,
 ) !?[]const u8 {
-    for (preferred) |candidate| {
-        if (isExecutable(candidate)) return candidate;
+    // An explicit PATH tool remains selected when setup adds a system copy.
+    // Relative entries retain their lower priority than known install paths.
+    if (search_path) |path| {
+        if (try findOnPath(allocator, name, path, true)) |executable| return executable;
     }
+    for (fallbacks) |candidate| if (isExecutable(candidate)) return candidate;
+    if (builtin.os.tag != .windows) {
+        if (search_path) |path| return findOnPath(allocator, name, path, false);
+    }
+    return null;
+}
 
-    const path = search_path orelse return null;
+fn findOnPath(allocator: Allocator, name: []const u8, path: []const u8, absolute: bool) !?[]const u8 {
     if (path.len == 0) return null;
     const executable_name = if (builtin.os.tag == .windows) try std.mem.concat(allocator, u8, &.{ name, ".exe" }) else name;
     defer if (builtin.os.tag == .windows) allocator.free(executable_name);
@@ -160,7 +168,7 @@ fn findExecutable(
         // An empty component denotes the working directory. Include the slash
         // so the child starts the selected executable without another PATH lookup.
         const directory = if (entry.len == 0) "." else entry;
-        if (builtin.os.tag == .windows and !std.fs.path.isAbsolute(directory)) continue;
+        if (std.fs.path.isAbsolute(directory) != absolute) continue;
         const candidate = try std.fs.path.join(allocator, &.{ directory, executable_name });
         if (isExecutable(candidate)) return candidate;
         allocator.free(candidate);
@@ -867,7 +875,7 @@ test "capture stops a silent downloader even when it closes both pipes" {
     }
 }
 
-test "executable lookup prefers an executable file and can disable PATH fallback" {
+test "executable lookup preserves an explicit PATH tool and keeps known fallbacks" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -884,7 +892,9 @@ test "executable lookup prefers an executable file and can disable PATH fallback
 
     const preferred_path = try std.fs.path.join(allocator, &.{ temp_path, "preferred" });
     const fallback_path = try std.fs.path.join(allocator, &.{ temp_path, "tool" });
-    try std.testing.expectEqualStrings(preferred_path, (try findExecutable(allocator, "tool", &.{preferred_path}, temp_path)).?);
+    try std.testing.expectEqualStrings(fallback_path, (try findExecutable(allocator, "tool", &.{preferred_path}, temp_path)).?);
+    try std.testing.expectEqualStrings(preferred_path, (try findExecutable(allocator, "tool", &.{preferred_path}, null)).?);
+    try std.testing.expectEqualStrings(preferred_path, (try findExecutable(allocator, "tool", &.{preferred_path}, ".")).?);
     try preferred.chmod(0o644);
     try std.testing.expect(try findExecutable(allocator, "tool", &.{preferred_path}, null) == null);
     try std.testing.expectEqualStrings(fallback_path, (try findExecutable(allocator, "tool", &.{preferred_path}, temp_path)).?);

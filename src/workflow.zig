@@ -937,17 +937,32 @@ pub const App = struct {
     const MovedRoot = struct {
         old: []const u8,
         new: []const u8,
+        canonical_old: ?[]const u8,
 
-        fn rebase(self: MovedRoot, allocator: Allocator, original: []const u8) ![]const u8 {
+        fn rebase(self: MovedRoot, allocator: Allocator, original: []const u8) !?[]const u8 {
             const windows_paths = !fs.path.isAbsolutePosix(self.old);
-            if (windows_paths and !fs.path.isAbsoluteWindows(original)) return original;
-            if (!windows_paths and !fs.path.isAbsolutePosix(original)) return original;
+            if (windows_paths and !fs.path.isAbsoluteWindows(original)) return null;
+            if (!windows_paths and !fs.path.isAbsolutePosix(original)) return null;
             const separators = if (windows_paths) "\\/" else "/";
             var prefix = std.mem.tokenizeAny(u8, self.old, separators);
             var suffix = std.mem.tokenizeAny(u8, original, separators);
+            var matches = true;
+            var prefix_end: usize = 0;
             while (prefix.next()) |part| {
-                const current = suffix.next() orelse return original;
-                if (!(if (windows_paths) std.ascii.eqlIgnoreCase(part, current) else eq(u8, part, current))) return original;
+                const current = suffix.next() orelse return null;
+                prefix_end = @intFromPtr(current.ptr) - @intFromPtr(original.ptr) + current.len;
+                matches = matches and (if (windows_paths) std.ascii.eqlIgnoreCase(part, current) else eq(u8, part, current));
+            }
+            if (!matches) {
+                const canonical_old = self.canonical_old orelse return null;
+                const candidate = original[0..prefix_end];
+                // Windows may store a short path such as RUNNER~1 while the
+                // user selects its long spelling. Plain path matching above
+                // also works after the original folder has been relocated.
+                if (candidate.len < 3 or !std.ascii.eqlIgnoreCase(self.old[0..2], candidate[0..2])) return null;
+                const canonical = windowsLocalRealPath(allocator, candidate) orelse return null;
+                defer allocator.free(canonical);
+                if (!std.ascii.eqlIgnoreCase(canonical_old, canonical)) return null;
             }
             var components: std.ArrayList([]const u8) = .empty;
             defer components.deinit(allocator);
@@ -960,9 +975,23 @@ pub const App = struct {
                 try components.append(allocator, part);
             }
             if (components.items.len == 1) return error.InvalidBackupMediaPath;
-            return fs.path.join(allocator, components.items);
+            return try fs.path.join(allocator, components.items);
         }
     };
+
+    fn windowsLocalRealPath(allocator: Allocator, path: []const u8) ?[]u8 {
+        return if (builtin.os.tag == .windows) windows.longLocalPath(allocator, path) else null;
+    }
+
+    fn backupPathKey(allocator: Allocator, path: []const u8, moving: bool) ![]const u8 {
+        if (moving and std.mem.indexOfScalar(u8, path, '~') != null) {
+            if (windowsLocalRealPath(allocator, path)) |long| return long;
+        }
+        if (builtin.os.tag != .windows or std.mem.indexOfScalar(u8, path, '/') == null) return path;
+        const normalized = try allocator.dupe(u8, path);
+        std.mem.replaceScalar(u8, normalized, '/', '\\');
+        return normalized;
+    }
 
     pub fn backup(self: App, operation: cli.BackupAction) !u8 {
         switch (operation) {
@@ -1027,6 +1056,7 @@ pub const App = struct {
         try self.restoreBackup(filename, .{
             .old = old,
             .new = try paths.absolute(self.allocator, self.home, new),
+            .canonical_old = windowsLocalRealPath(self.allocator, old),
         });
     }
 
@@ -1059,24 +1089,34 @@ pub const App = struct {
                 try data.profiles.append(self.allocator, incoming);
             }
         }
-        var target_paths: std.StringHashMapUnmanaged(u64) = .empty;
+        var target_paths: std.StringHashMapUnmanaged(state.Media) = .empty;
         defer target_paths.deinit(self.allocator);
         var playback_targets: PlaybackTargets = .empty;
         defer playback_targets.deinit(self.allocator);
         const has_playback = if (payload.playback) |entries| entries.len != 0 else false;
-        for (data.media.items) |item| _ = try target_paths.getOrPutValue(self.allocator, item.path, item.id);
+        var moved = false;
+        for (data.media.items) |item| {
+            const key = try backupPathKey(self.allocator, item.path, move != null);
+            _ = try target_paths.getOrPutValue(self.allocator, key, item);
+        }
         for (payload.media) |item| {
             var incoming = item;
-            if (move) |roots| incoming.path = try roots.rebase(self.allocator, item.path);
+            if (move) |roots| {
+                if (try roots.rebase(self.allocator, item.path)) |new_path| {
+                    incoming.path = new_path;
+                    moved = true;
+                }
+            }
             const absolute = fs.path.isAbsolute(incoming.path);
             if (absolute) {
-                const target = try target_paths.getOrPut(self.allocator, incoming.path);
+                const key = try backupPathKey(self.allocator, incoming.path, move != null);
+                const target = try target_paths.getOrPut(self.allocator, key);
                 if (!target.found_existing) {
                     incoming.id = try data.allocateId();
                     incoming.job_id = null;
                     try data.media.append(self.allocator, incoming);
-                    target.value_ptr.* = incoming.id;
-                } else incoming.id = target.value_ptr.*;
+                    target.value_ptr.* = incoming;
+                } else incoming = target.value_ptr.*;
             }
             if (has_playback) {
                 const target = try playback_targets.getOrPut(self.allocator, item.id);
@@ -1087,6 +1127,7 @@ pub const App = struct {
                 };
             }
         }
+        if (move != null and !moved) return self.report("No library paths matched OLD_ROOT. Use the original absolute folder shown in the backup.", .{});
         for (payload.subscriptions) |saved| {
             var entry = saved.subscription;
             if (entry.name.len == 0 or entry.source.len == 0 or entry.every_hours == 0 or

@@ -15,18 +15,24 @@ from urllib.parse import quote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 
-def expect_closed(url):
-    deadline = time.monotonic() + 5
+def expect_closed(host, port):
+    deadline = time.monotonic() + 6
+    last_error = None
     while time.monotonic() < deadline:
         try:
-            with socket.create_connection((url.hostname, url.port), timeout=2):
+            with socket.create_connection((host, port), timeout=0.4):
                 pass
         except OSError as error:
             if error.errno == errno.ECONNREFUSED or getattr(error, "winerror", None) == 10061:
                 return
-            raise
+            # Closing a listening socket can reset a handshake that had
+            # already entered its backlog. Retry until a fresh connection is
+            # refused. A timeout by itself cannot prove the socket closed.
+            if not isinstance(error, (ConnectionResetError, TimeoutError)):
+                raise
+            last_error = error
         time.sleep(0.05)
-    raise AssertionError("Phone transfer listener did not close")
+    raise AssertionError(f"Phone transfer listener did not close at {host}:{port}") from last_error
 
 
 def exercise_transfer(engine, directory):
@@ -101,7 +107,9 @@ def exercise_transfer(engine, directory):
     finally:
         assert bridge("transfer_stop", port=share["port"], source=share["stop_token"])["ok"]
 
-    expect_closed(url)
+    expect_closed("127.0.0.1", share["port"])
+    if os.name != "nt":
+        expect_closed(url.hostname, url.port)
 
     # The share must also close if the desktop host exits without sending stop.
     owner = subprocess.run(
@@ -111,7 +119,9 @@ def exercise_transfer(engine, directory):
     )
     owned = json.loads(owner.stdout)
     assert owned["ok"], owned
-    expect_closed(urlsplit(owned["data"]["endpoint"]))
+    # Loopback gives a deterministic refusal when the worker closes its two
+    # listeners. Probing a LAN port here can instead hit host firewall rules.
+    expect_closed("127.0.0.1", owned["data"]["port"])
 
     missing = directory / "missing.mp4"
     missing_id = import_file(missing, b"removed after import")

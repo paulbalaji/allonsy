@@ -231,11 +231,25 @@ def main():
         run_cli("library", "import", str(moved_media))
         moved_id = request("snapshot")["data"]["media"][0]["id"]
         assert request("playback_bookmark", id=moved_id, position_ms=500, name="Local marker")["ok"]
-        run_cli("backup", "restore-moved", str(portable), str(path.parent.resolve()), str(moved))
-        assert len(request("snapshot")["data"]["media"]) == 1
+        before_move = request("snapshot")["data"]
+        wrong_root = request("backup_restore", source=str(portable), old_root=str(path.parent / "wrong"), new_root=str(moved))
+        assert not wrong_root["ok"] and "No library paths matched" in wrong_root["message"]
+        assert request("snapshot")["data"] == before_move
+        old_root = path.parent.resolve()
+        run_cli("backup", "restore-moved", str(portable), old_root.as_posix(), moved.resolve().as_posix())
+        moved_catalog = request("snapshot")["data"]["media"]
+        assert len(moved_catalog) == 1, (carried["media"], old_root, moved_catalog)
         assert request("playback_details", id=moved_id)["data"]["bookmarks"] == [
             {"position_ms": 500, "label": "Local marker"}, {"position_ms": 1250, "label": "Tide notes"},
         ]
+        if os.name == "nt":
+            alternate = Path(directory) / "backup-alternate-separators.json"
+            media = [dict(record, path=Path(record["path"]).as_posix()) for record in legacy["media"]]
+            alternate.write_text(json.dumps(dict(legacy, media=media)), encoding="utf-8")
+            env["XDG_STATE_HOME"] = original
+            before = request("snapshot")["data"]["media"]
+            run_cli("backup", "restore", str(alternate))
+            assert request("snapshot")["data"]["media"] == before
         env["XDG_STATE_HOME"] = str(Path(directory) / "restore-with-existing-profile")
         run_cli("profile", "set", "Music", "--before-download", sys.executable)
         assert request("subscription_auto_check", enabled=True)["ok"]

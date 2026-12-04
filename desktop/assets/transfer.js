@@ -19,6 +19,7 @@ async function openTransfer(file) {
   const selection = { id: file.id, path: file.path };
   transferFile = selection;
   transferStart.disabled = true;
+  transferAddress.disabled = false;
   transferNetwork.hidden = true;
   transferSettings.hidden = false;
   transferResult.hidden = true;
@@ -59,7 +60,7 @@ function updateTransferCountdown() {
   const seconds = Math.max(0, Math.ceil((transferSession.expiresAt - Date.now()) / 1000));
   const text = seconds ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` : "Expired";
   $("#phone-transfer-countdown").textContent = text;
-  if (seconds === 0) {
+  if (seconds === 0 && !transferStop.disabled) {
     clearInterval(transferClock);
     transferClock = null;
     transferSession = null;
@@ -110,16 +111,18 @@ transferSettings.addEventListener("submit", async event => {
 
 async function closeTransfer() {
   if (!transferDialog.open || transferStop.disabled) return;
-  if (transferSession) {
+  const session = transferSession;
+  if (session) {
     transferStop.disabled = true;
     try {
-      await stopTransfer(transferSession);
+      await stopTransfer(session);
     } catch (error) {
       transferStatus.textContent = "Could not stop the share. Try again or let the link expire.";
       return;
     } finally {
       transferStop.disabled = false;
     }
+    if (transferSession !== session) return;
   }
   clearInterval(transferClock);
   transferClock = null;

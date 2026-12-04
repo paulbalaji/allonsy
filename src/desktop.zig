@@ -8,6 +8,7 @@ const setup = @import("setup.zig");
 
 test {
     _ = player;
+    _ = setup;
     _ = transfer;
 }
 const state = @import("state.zig");
@@ -138,6 +139,8 @@ pub fn main() void {
             error.InvalidPlaybackPosition => "Choose a valid position in the file.",
             error.InvalidBookmarkLabel => "Use a bookmark label of 1 to 120 bytes.",
             error.TooManyBookmarks => "This file already has 100 bookmarks.",
+            error.InvalidBackupPlayback => "The backup contains invalid playback positions or bookmarks.",
+            error.InvalidBackupMediaPath => "The backup contains a media path outside the original folder.",
             error.JobFailed => "A job failed. Open its log for details.",
             error.PreviewMediaUnavailable => "The library file is empty or has moved.",
             error.PreviewUnsupported => "This file format cannot be played in Allonsy.",

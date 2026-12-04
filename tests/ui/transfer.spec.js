@@ -56,7 +56,7 @@ test("asks for a local network and never creates a link when offline", async ({ 
 });
 
 test("cancels a receipt that arrives after the share dialog closes", async ({ page, desktop }) => {
-  desktop.handlers.set("transfer_interfaces", () => [links[1]]);
+  desktop.handlers.set("transfer_interfaces", () => links);
   let publish;
   const receipt = new Promise(resolve => { publish = resolve; });
   desktop.handlers.set("transfer_open", () => receipt);
@@ -70,6 +70,7 @@ test("cancels a receipt that arrives after the share dialog closes", async ({ pa
   publish(share);
   await expect.poll(() => desktop.calls).toContainEqual({ op: "transfer_stop", port: share.port, source: share.stop_token });
   await expect(dialog.getByRole("img", { name: "Download QR code" })).toBeHidden();
+  await dialog.getByLabel("Computer’s network address").selectOption(links[1].address);
 });
 
 test("hides the expired QR and lets the user restart", async ({ page, desktop }) => {
@@ -81,4 +82,20 @@ test("hides the expired QR and lets the user restart", async ({ page, desktop })
   await expect(dialog.getByRole("status")).toHaveText("This link expired. Start sharing to make a new one.");
   await expect(dialog.getByRole("img", { name: "Download QR code" })).toBeHidden();
   await expect(dialog.getByRole("button", { name: "Start sharing" })).toBeEnabled();
+});
+
+test("does not restart a share while stopping an expired link", async ({ page, desktop }) => {
+  desktop.handlers.set("transfer_interfaces", () => [links[1]]);
+  desktop.handlers.set("transfer_open", () => ({ ...share, expires_in: 2 }));
+  let stopped;
+  const response = new Promise(resolve => { stopped = resolve; });
+  desktop.handlers.set("transfer_stop", () => response);
+  const dialog = await openTransfer(page, desktop);
+  const start = dialog.getByRole("button", { name: "Start sharing" });
+  await start.click();
+  await dialog.getByRole("button", { name: "Stop sharing" }).click();
+  await expect(dialog.getByText("Expired", { exact: true })).toBeVisible();
+  await expect(start).toBeHidden();
+  stopped();
+  await expect(dialog).toBeHidden();
 });

@@ -76,7 +76,7 @@ open zig-out/Allonsy.app
 
 ## Desktop workflow
 
-![Allonsy Library showing playback controls, subtitle search, and disk usage](docs/library.png)
+![Allonsy Library showing subtitle and bookmark search, playback controls, and Send to phone](docs/library.png)
 
 The screenshots use sample data.
 

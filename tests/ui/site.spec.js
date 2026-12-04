@@ -1,10 +1,11 @@
 import { test, expect } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 
-for (const { platform, preferred, width } of [
+for (const { platform, preferred, width, mobile } of [
   { platform: "MacIntel", preferred: "macos", width: 1280 },
   { platform: "Win32", preferred: "windows", width: 1280 },
   { platform: "Linux x86_64", preferred: "linux", width: 320 },
+  { platform: "Linux aarch64", width: 390, mobile: true },
 ]) {
   test(`landing page offers direct downloads on ${platform}`, async ({ context, page }) => {
     const failed = [];
@@ -15,11 +16,15 @@ for (const { platform, preferred, width } of [
       const path = fileURLToPath(new URL(`../../site/dist${pathname === "/" ? "/index.html" : pathname}`, import.meta.url));
       return route.fulfill({ path });
     });
-    await page.addInitScript(value => Object.defineProperty(navigator, "platform", { value }), platform);
+    await page.addInitScript(({ platform, mobile }) => {
+      Object.defineProperty(navigator, "platform", { value: platform });
+      if (mobile) Object.defineProperty(navigator, "userAgent", { value: "Android" });
+    }, { platform, mobile });
     await page.setViewportSize({ width, height: 740 });
     await page.goto("https://allonsy.download/");
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
-    await expect(page.locator(".download-platform").first()).toHaveAttribute("data-platform", preferred);
+    if (preferred) await expect(page.locator(".download-platform.preferred")).toHaveAttribute("data-platform", preferred);
+    else await expect(page.locator(".download-platform.preferred")).toHaveCount(0);
     for (const [name, asset] of [
       ["macOS Apple Silicon", "allonsy-macos-arm64.dmg"],
       ["macOS Intel", "allonsy-macos-x86_64.dmg"],

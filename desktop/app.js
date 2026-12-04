@@ -1455,15 +1455,15 @@ $("#backup-save").addEventListener("click", async () => {
   }
 });
 const backupRestore = $("#backup-restore-form");
-let backupSource = null;
-let backupDestination = null;
+let backupSelection = null;
 
-$("#backup-restore").addEventListener("click", async () => {
+$("#backup-restore").addEventListener("click", async event => {
+  const opener = event.currentTarget;
+  opener.disabled = true;
   try {
     const source = await request("choose_file");
     if (!source) return;
-    backupSource = source;
-    backupDestination = null;
+    backupSelection = { source, destination: null };
     backupRestore.reset();
     $("details", backupRestore).open = false;
     $("#backup-new-root-name").textContent = "";
@@ -1472,14 +1472,17 @@ $("#backup-restore").addEventListener("click", async () => {
     $("#backup-restore-title").focus();
   } catch (error) {
     notify(error.message ?? String(error), true);
+  } finally {
+    opener.disabled = false;
   }
 });
 
 $("#backup-new-root").addEventListener("click", async () => {
+  const selection = backupSelection;
   try {
     const folder = await request("choose_directory");
-    if (!folder) return;
-    backupDestination = folder;
+    if (!folder || !selection || backupSelection !== selection) return;
+    selection.destination = folder;
     $("#backup-new-root-name").textContent = folder;
   } catch (error) {
     notify(error.message ?? String(error), true);
@@ -1487,29 +1490,36 @@ $("#backup-new-root").addEventListener("click", async () => {
 });
 
 function closeBackupRestore() {
-  backupSource = null;
-  backupDestination = null;
+  backupSelection = null;
   backupRestore.hidden = true;
-  $("#backup-restore").focus();
 }
 
-$("#backup-restore-cancel").addEventListener("click", closeBackupRestore);
+$("#backup-restore-cancel").addEventListener("click", () => {
+  closeBackupRestore();
+  $("#backup-restore").focus();
+});
 backupRestore.addEventListener("submit", async event => {
   event.preventDefault();
-  if (!backupSource) return;
-  const source = backupSource;
+  if (!backupSelection || event.submitter.disabled) return;
+  const { source, destination } = backupSelection;
   const remap = $("details", backupRestore).open;
   const old_root = $("#backup-old-root").value.trim();
-  if (remap && (!old_root || !backupDestination)) {
+  if (remap && (!old_root || !destination)) {
     notify("Enter the original folder and choose the new folder.", true);
     return;
   }
-  const paths = remap ? { old_root, new_root: backupDestination } : {};
-  event.submitter.disabled = true;
+  const paths = remap ? { old_root, new_root: destination } : {};
+  const opener = $("#backup-restore");
+  const controls = [opener, ...$$("button, input", backupRestore)];
+  for (const control of controls) control.disabled = true;
+  const label = event.submitter.textContent;
+  event.submitter.textContent = "Restoring…";
   try {
-    if (await command("backup_restore", { source, ...paths }, "Backup entries added.") && backupSource === source) closeBackupRestore();
+    if (await command("backup_restore", { source, ...paths }, "Backup entries added.")) closeBackupRestore();
   } finally {
-    event.submitter.disabled = false;
+    for (const control of controls) control.disabled = false;
+    event.submitter.textContent = label;
+    if (!$("#profiles").hidden) (backupRestore.hidden ? opener : event.submitter).focus();
   }
 });
 $("#cancel-profile").addEventListener("click", closeProfileEditor);
@@ -1635,39 +1645,60 @@ initializeTray();
 checkForUpdates();
 window.setInterval(checkForUpdates, 1500);
 
-async function checkDownloadTools(operation = "setup_status", interactive = false) {
+function showDownloadTools(result, justInstalled = false) {
   const panel = $("#download-setup");
-  const status = $("#download-setup-status");
   const help = $("#download-setup-help");
+  panel.hidden = result.missing.length === 0;
+  if (panel.hidden) return;
+  $("#download-setup-status").textContent = `Missing ${result.missing.join(", ")}.`;
+  $("#setup-install").hidden = !result.manager_available;
+  $("#setup-guide").hidden = result.manager_available;
+  if (justInstalled) {
+    help.textContent = "Reopen Allonsy if your package manager has just updated your environment.";
+  } else if (result.platform === "macos") {
+    help.textContent = result.manager_available ? "Allonsy uses Homebrew to install missing packages and reuses the tools already available." : "Install Homebrew, then check again.";
+  } else if (result.platform === "windows") {
+    help.textContent = result.manager_available ? "Allonsy installs missing packages with WinGet and accepts their package agreements." : "Set up WinGet with Microsoft App Installer, then check again.";
+  } else {
+    help.textContent = "Install the missing tools with your package manager, then check again.";
+  }
+}
+
+async function checkDownloadTools(operation = "setup_status", interactive = false) {
+  const status = $("#download-setup-status");
+  const failure = $("#download-setup-error");
   const install = $("#setup-install");
   const guide = $("#setup-guide");
   const check = $("#setup-check");
   check.disabled = install.disabled = guide.disabled = true;
-  if (operation === "setup_install") status.textContent = "Installing download tools…";
+  failure.hidden = true;
+  const installing = operation === "setup_install";
+  const previousStatus = status.textContent;
+  if (installing) status.textContent = "Installing download tools…";
   try {
     const result = await request(operation);
-    panel.hidden = result.missing.length === 0;
-    if (panel.hidden) {
-      if (interactive) {
-        notify("Download tools are ready.");
-        if (!$("#downloads").hidden) sourceField.focus();
-      }
-      return;
-    }
-    status.textContent = `Missing ${result.missing.join(", ")}.`;
-    install.hidden = !result.manager_available;
-    guide.hidden = result.manager_available;
-    if (operation === "setup_install") {
-      help.textContent = "Reopen Allonsy if your package manager has just updated your environment.";
-    } else if (result.platform === "macos") {
-      help.textContent = result.manager_available ? "Allonsy installs the missing tools with Homebrew." : "Install Homebrew, then check again.";
-    } else if (result.platform === "windows") {
-      help.textContent = result.manager_available ? "Install uses WinGet and accepts the tools’ package agreements." : "Set up WinGet with Microsoft App Installer, then check again.";
-    } else {
-      help.textContent = "Install the missing tools with your package manager, then check again.";
+    showDownloadTools(result, installing);
+    if (result.missing.length === 0 && interactive) {
+      notify("Download tools are ready.");
+      if (!$("#downloads").hidden) sourceField.focus();
     }
   } catch (error) {
-    if (interactive) status.textContent = error.message ?? String(error);
+    if (!interactive) {
+      $("#download-setup").hidden = false;
+      status.textContent = "Could not check download tools.";
+    } else status.textContent = previousStatus;
+    if (installing) {
+      try {
+        showDownloadTools(await request("setup_status"));
+      } catch {
+        // Keep the last known tools if the engine can't recheck them.
+      }
+    }
+    if ($("#download-setup").hidden) notify(error.message ?? String(error), true);
+    else {
+      failure.textContent = error.message ?? String(error);
+      failure.hidden = false;
+    }
   } finally {
     check.disabled = install.disabled = guide.disabled = false;
   }
@@ -1679,7 +1710,9 @@ $("#setup-guide").addEventListener("click", async () => {
   try {
     await request("setup_guide");
   } catch (error) {
-    $("#download-setup-status").textContent = error.message ?? String(error);
+    const failure = $("#download-setup-error");
+    failure.textContent = error.message ?? String(error);
+    failure.hidden = false;
   }
 });
 checkDownloadTools();
