@@ -1,5 +1,27 @@
 import { test, expect } from "./desktop.fixture.js";
 
+test("portable backup includes playback by choice and restores relocated media", async ({ page, desktop }) => {
+  desktop.handlers.set("save_file", () => "/fixture/backup.json");
+  desktop.handlers.set("choose_file", () => "/fixture/backup.json");
+  desktop.handlers.set("choose_directory", () => "/fixture/new");
+  desktop.handlers.set("backup_save", () => null);
+  desktop.handlers.set("backup_restore", () => null);
+  await page.getByRole("button", { name: "Profiles", exact: true }).click();
+  await page.getByLabel("Include playback and bookmarks").check();
+  await page.getByRole("button", { name: "Save backup", exact: true }).click();
+  await expect(page.getByText("Backup saved.")).toBeVisible();
+  expect(desktop.calls).toContainEqual({ op: "backup_save", output: "/fixture/backup.json", include_playback: true });
+
+  await page.getByRole("button", { name: "Restore backup", exact: true }).click();
+  await page.getByText("Files moved to a different folder").click();
+  await page.getByLabel("Original folder").fill("/fixture/old");
+  await page.getByRole("button", { name: "Choose new folder" }).click();
+  await expect(page.getByText("/fixture/new", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Restore", exact: true }).click();
+  await expect(page.getByText("Backup entries added.")).toBeVisible();
+  expect(desktop.calls).toContainEqual({ op: "backup_restore", source: "/fixture/backup.json", old_root: "/fixture/old", new_root: "/fixture/new" });
+});
+
 test("scans indexed files and shows metadata only when requested", async ({ page, desktop }) => {
   desktop.state.media.push(
     { id: 8, path: "/fixture/Movies/Field recording.mkv", tags: ["Coast"] },

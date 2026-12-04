@@ -3,6 +3,7 @@ const state = @import("state.zig");
 
 const file_name = "playback.json";
 pub const max_position_ms = 365 * 24 * 60 * 60 * 1000;
+const max_bookmarks = 100;
 
 pub const Bookmark = struct {
     position_ms: u64,
@@ -58,7 +59,7 @@ pub fn find(items: []Entry, media: state.Media) ?*Entry {
 pub fn changeBookmark(allocator: std.mem.Allocator, entry: *Entry, position: u64, text: ?[]const u8) !void {
     const label = if (text) |value| std.mem.trim(u8, value, " \t\r\n") else null;
     if (label) |value| {
-        if (value.len == 0 or value.len > 120 or !std.unicode.utf8ValidateSlice(value)) return error.InvalidBookmarkLabel;
+        if (!validLabel(value)) return error.InvalidBookmarkLabel;
     }
     var bookmarks: std.ArrayList(Bookmark) = .empty;
     var updated = false;
@@ -72,7 +73,7 @@ pub fn changeBookmark(allocator: std.mem.Allocator, entry: *Entry, position: u64
     }
     if (!updated) {
         if (label) |value| {
-            if (bookmarks.items.len >= 100) return error.TooManyBookmarks;
+            if (bookmarks.items.len >= max_bookmarks) return error.TooManyBookmarks;
             try bookmarks.append(allocator, .{ .position_ms = position, .label = value });
         }
     }
@@ -82,4 +83,46 @@ pub fn changeBookmark(allocator: std.mem.Allocator, entry: *Entry, position: u64
         }
     }.lessThan);
     entry.bookmarks = bookmarks.items;
+}
+
+fn validLabel(label: []const u8) bool {
+    return label.len > 0 and label.len <= 120 and std.unicode.utf8ValidateSlice(label);
+}
+
+pub fn validate(entry: Entry) !void {
+    if (entry.position_ms > max_position_ms or entry.bookmarks.len > max_bookmarks or
+        (entry.position_ms == 0 and entry.bookmarks.len == 0)) return error.InvalidBackupPlayback;
+    var previous: ?u64 = null;
+    for (entry.bookmarks) |bookmark| {
+        if (bookmark.position_ms > max_position_ms or !validLabel(bookmark.label) or
+            bookmark.label.len != std.mem.trim(u8, bookmark.label, " \t\r\n").len or
+            (previous != null and bookmark.position_ms <= previous.?)) return error.InvalidBackupPlayback;
+        previous = bookmark.position_ms;
+    }
+}
+
+/// If playback already exists locally, retain its resume point and bookmark
+/// labels. Fill remaining bookmark slots in playback order.
+pub fn mergeBookmarks(allocator: std.mem.Allocator, entry: *Entry, incoming: []const Bookmark) !bool {
+    var merged: std.ArrayList(Bookmark) = .empty;
+    errdefer merged.deinit(allocator);
+    var incoming_index: usize = 0;
+    var remaining = max_bookmarks -| entry.bookmarks.len;
+    for (entry.bookmarks) |local| {
+        while (remaining > 0 and incoming_index < incoming.len and incoming[incoming_index].position_ms < local.position_ms) {
+            try merged.append(allocator, incoming[incoming_index]);
+            remaining -= 1;
+            incoming_index += 1;
+        }
+        if (incoming_index < incoming.len and incoming[incoming_index].position_ms == local.position_ms) incoming_index += 1;
+        try merged.append(allocator, local);
+    }
+    const spill = incoming[incoming_index..][0..@min(remaining, incoming.len - incoming_index)];
+    if (spill.len == 0 and merged.items.len == entry.bookmarks.len) {
+        merged.deinit(allocator);
+        return false;
+    }
+    try merged.appendSlice(allocator, spill);
+    entry.bookmarks = try merged.toOwnedSlice(allocator);
+    return true;
 }

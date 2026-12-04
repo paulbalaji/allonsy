@@ -3,9 +3,12 @@ const builtin = @import("builtin");
 const download = @import("download.zig");
 const paths = @import("paths.zig");
 const player = @import("player.zig");
+const transfer = @import("transfer.zig");
+const setup = @import("setup.zig");
 
 test {
     _ = player;
+    _ = transfer;
 }
 const state = @import("state.zig");
 const App = @import("workflow.zig").App;
@@ -13,6 +16,9 @@ const App = @import("workflow.zig").App;
 const Request = struct {
     op: enum {
         snapshot,
+        setup_status,
+        setup_install,
+        setup_guide,
         inspect,
         inspect_playlist,
         enqueue,
@@ -26,6 +32,9 @@ const Request = struct {
         remove,
         log,
         player_open,
+        transfer_interfaces,
+        transfer_open,
+        transfer_stop,
         open,
         reveal,
         profile_save,
@@ -57,6 +66,9 @@ const Request = struct {
     position_ms: ?u64 = null,
     language: []const u8 = "",
     embedded: bool = false,
+    include_playback: bool = false,
+    old_root: ?[]const u8 = null,
+    new_root: ?[]const u8 = null,
     media_ids: ?[]const u64 = null,
     source: ?[]const u8 = null,
     output: ?[]const u8 = null,
@@ -71,6 +83,9 @@ const Request = struct {
     every_hours: u32 = 24,
     player_target: player.Target = .mp4,
     transcode: bool = false,
+    address: ?[]const u8 = null,
+    port: u16 = 0,
+    owner_pid: u32 = 0,
     options: download.Options = .{},
     disable_audio_extraction: bool = false,
 };
@@ -100,8 +115,8 @@ pub fn main() void {
     var messages: std.Io.Writer.Allocating = .init(allocator);
     defer messages.deinit();
     const args = std.process.argsAlloc(allocator) catch return;
-    const player_worker = args.len == 2 and std.mem.eql(u8, args[1], "--player-worker");
-    run(allocator, &stdout.interface, &messages.writer, player_worker) catch |err| {
+    const worker: Worker = if (args.len == 2 and std.mem.eql(u8, args[1], "--player-worker")) .player else if (args.len == 2 and std.mem.eql(u8, args[1], "--transfer-worker")) .transfer else .request;
+    run(allocator, &stdout.interface, &messages.writer, worker) catch |err| {
         const details = std.mem.trim(u8, messages.written(), " \r\n\t");
         const message = if (details.len > 0 and std.unicode.utf8ValidateSlice(details)) details else switch (err) {
             error.MissingSource => "Enter a video URL or YouTube video ID.",
@@ -127,15 +142,23 @@ pub fn main() void {
             error.PreviewMediaUnavailable => "The library file is empty or has moved.",
             error.PreviewUnsupported => "This file format cannot be played in Allonsy.",
             error.PlayerUnavailable => "The embedded player could not start.",
+            error.TransferNetworkUnavailable => "Connect to the same Wi-Fi or private network as your phone.",
+            error.TransferUnavailable => "The phone transfer could not be started or stopped.",
+            error.TransferFileUnavailable => "This library file has moved or cannot be shared.",
+            error.SetupInProgress => "Another Allonsy window is already installing download tools.",
+            error.SetupManagerUnavailable => "Set up Homebrew or WinGet first, then check again.",
+            error.OpenSetupGuideFailed => "The setup guide could not be opened.",
             error.OperationFailed => "The operation failed.",
             else => @errorName(err),
         };
         std.json.Stringify.value(.{ .ok = false, .message = message }, .{}, &stdout.interface) catch {};
-        if (player_worker) stdout.interface.writeByte('\n') catch {};
+        if (worker != .request) stdout.interface.writeByte('\n') catch {};
     };
 }
 
-fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.Io.Writer, player_worker: bool) !void {
+const Worker = enum { request, player, transfer };
+
+fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.Io.Writer, worker: Worker) !void {
     var buffer: [4096]u8 = undefined;
     var input = std.fs.File.stdin().readerStreaming(&buffer);
     const body = try input.interface.allocRemaining(allocator, .limited(128 * 1024));
@@ -150,14 +173,30 @@ fn run(allocator: std.mem.Allocator, output: *std.Io.Writer, diagnostics: *std.I
     defer app.store.close();
     app.live_output = false;
 
-    if (player_worker) {
+    if (worker == .player) {
         if (request.op != .player_open) return error.PlayerUnavailable;
         return player.serve(app, request.id orelse return error.MissingId, request.player_target, request.transcode, output);
+    }
+    if (worker == .transfer) {
+        if (request.op != .transfer_open) return error.TransferUnavailable;
+        return transfer.serve(app, request.id orelse return error.MissingId, request.address orelse return error.TransferNetworkUnavailable, request.owner_pid, output);
     }
 
     switch (request.op) {
         .player_open => try player.open(app, request.id orelse return error.MissingId, request.player_target, request.transcode, output),
+        .transfer_interfaces => try respond(output, try transfer.availableInterfaces(app.allocator)),
+        .transfer_open => try transfer.open(app, request.id orelse return error.MissingId, request.address orelse return error.TransferNetworkUnavailable, output),
+        .transfer_stop => {
+            transfer.stop(request.port, request.source orelse return error.TransferUnavailable) catch return error.TransferUnavailable;
+            try respond(output, null);
+        },
         .snapshot => try snapshot(app, output),
+        .setup_status => try respond(output, try setup.status(app)),
+        .setup_install => try respond(output, try setup.install(app)),
+        .setup_guide => {
+            try setup.openGuide(app);
+            try respond(output, null);
+        },
         .library_metrics => try respond(output, try app.libraryMetrics()),
         .library_dates => try respond(output, try app.libraryDates()),
         .library_metadata => try respond(output, try app.libraryMetadata(request.id orelse return error.MissingId)),
@@ -243,8 +282,18 @@ fn act(app: App, request: Request) !void {
         } })),
         .library_import => try checkStatus(try app.library(.{ .import_file = try required(request.source, error.MissingSource) })),
         .library_export => try app.exportLibrary(try required(request.output, error.MissingOutput)),
-        .backup_save => try checkStatus(try app.backup(.{ .save = try required(request.output, error.MissingOutput) })),
-        .backup_restore => try checkStatus(try app.backup(.{ .restore = try required(request.source, error.MissingSource) })),
+        .backup_save => {
+            const destination = try required(request.output, error.MissingOutput);
+            try checkStatus(try app.backup(if (request.include_playback) .{ .save_portable = destination } else .{ .save = destination }));
+        },
+        .backup_restore => {
+            const source = try required(request.source, error.MissingSource);
+            if (request.old_root == null and request.new_root == null) {
+                try checkStatus(try app.backup(.{ .restore = source }));
+            } else {
+                try app.restoreMovedBackup(source, try required(request.old_root, error.MissingSource), try required(request.new_root, error.MissingOutput));
+            }
+        },
         .library_favorite => try checkStatus(try app.library(.{ .favorite = .{
             .id = request.id orelse return error.MissingId,
             .enabled = request.enabled,

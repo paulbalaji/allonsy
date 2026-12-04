@@ -146,11 +146,19 @@ def exercise_player(engine, directory, host):
     ], check=True, timeout=15)
     original = video.read_bytes()
     id = import_file(video)
-    if shutil.which("ffprobe", path=env["PATH"]):
+    has_ffprobe = shutil.which("ffprobe", path=env["PATH"])
+    if has_ffprobe:
         matches = bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="eng", media_ids=[id])
         assert matches["ok"], matches
         assert matches["data"] == {"complete": True, "hits": [{"id": id, "track": "Embedded · eng", "seconds": 0}]}
+        entries = sorted((directory / "allonsy" / "caption-cache-v1").glob("?" * 64))
+        assert len(entries) == 2
+        for entry in entries:
+            os.utime(entry, (1_753_188_000, 1_753_188_000))
+        cached = bridge("library_search_subtitles", source="caption", embedded=True, language="eng", media_ids=[id])
+        assert cached == matches
         assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="fra")["data"]["hits"] == []
+        assert all(entry.stat().st_mtime == 1_753_188_000 for entry in entries)
     for target, force in (("mp4", False), ("mp4", True), ("webm", True)):
         endpoint = open_player(id, target, force)
         try:
@@ -169,8 +177,28 @@ def exercise_player(engine, directory, host):
         finally:
             close_player(endpoint)
         assert not list(preview_root.glob("allonsy-preview-*"))
+    converted = directory / "converted.mp4"
+    reply = bridge("convert", id=id, output=str(converted))
+    assert reply["ok"], reply
+    payload = converted.read_bytes()
+    assert payload[4:8] == b"ftyp"
+    assert not bridge("convert", id=id, output=str(converted))["ok"]
+    assert converted.read_bytes() == payload
+    assert not list(directory.glob(".allonsy-convert-*"))
     assert video.read_bytes() == original
-    print("Player smoke passed (WAV, seek ranges, MKV remux, MP4 and WebM fallback, subtitles)")
+    if has_ffprobe:
+        refreshed = video.with_name("refreshed.mkv")
+        subtitle.write_bytes(captions.replace(b"Fixture caption", b"Replacement caption for the cache"))
+        subprocess.run([
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-i", str(video), "-i", str(subtitle), "-map", "0:v:0", "-map", "1:0",
+            "-c:v", "copy", "-c:s", "srt", "-metadata:s:s:0", "language=eng", str(refreshed),
+        ], check=True, timeout=15)
+        refreshed.replace(video)
+        assert bridge("library_search_subtitles", source="Fixture caption", embedded=True, language="eng", media_ids=[id])["data"]["hits"] == []
+        assert bridge("library_search_subtitles", source="Replacement caption", embedded=True, language="eng", media_ids=[id])["data"] == matches["data"]
+        print("Embedded subtitle search reuses cached tracks and refreshes them when media changes")
+    print("Player smoke passed (WAV, seek ranges, remux, MP4 and WebM previews, subtitles, conversion)")
 
 
 if __name__ == "__main__":

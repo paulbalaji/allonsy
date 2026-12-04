@@ -1,9 +1,13 @@
 import { test as base, expect } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 
+const defaultSetup = () => ({ platform: "macos", manager_available: true, missing: [] });
+
 const resources = new Map([
   ["/index.html", "index.html"],
   ["/app.js", "app.js"],
+  ["/qrcodegen-v1.8.0-es6.js", "assets/qrcodegen-v1.8.0-es6.js"],
+  ["/transfer.js", "assets/transfer.js"],
   ["/app.css", "app.css"],
   ["/brand.css", "assets/brand.css"],
   ["/allonsy-mark.png", "assets/allonsy-mark.png"],
@@ -24,6 +28,7 @@ export const test = base.extend({
       home: "/fixture", destination: "/fixture/Movies",
     };
     const handlers = new Map([
+      ["setup_status", defaultSetup],
       ["playback_details", () => ({ position_ms: 0, bookmarks: [] })],
       ["playback_position", () => null],
     ]);
@@ -48,7 +53,7 @@ export const test = base.extend({
       const { op, ...payload } = request;
       if (op === "snapshot") return JSON.stringify({ ok: true, data: state });
       if (op === "clipboard_available") return { ok: true, data: true };
-      calls.push(request);
+      if (op !== "setup_status" || handlers.get(op) !== defaultSetup) calls.push(request);
       const handler = handlers.get(op);
       if (!handler) {
         const message = `Unexpected bridge operation: ${op}`;

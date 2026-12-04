@@ -60,47 +60,75 @@ pub fn findPrograms(
     home: []const u8,
     stderr: *std.Io.Writer,
 ) !Programs {
-    const installed_yt_dlp = try std.fs.path.join(allocator, &.{ home, ".local", "bin", if (builtin.os.tag == .windows) "yt-dlp.exe" else "yt-dlp" });
-    const path = searchPath(env);
     return .{
-        .yt_dlp = try requireProgram(allocator, "yt-dlp", &.{installed_yt_dlp}, path, stderr),
+        .yt_dlp = try findYtDlp(allocator, env, home, stderr),
         .ffmpeg = try findFfmpeg(allocator, env, stderr),
-        .deno = try requireProgram(allocator, "deno", &.{
-            "/opt/homebrew/bin/deno",
-            "/usr/local/bin/deno",
-        }, if (builtin.os.tag == .macos) null else path, stderr),
+        .deno = try findDeno(allocator, env, stderr),
     };
+}
+
+pub fn findYtDlp(allocator: Allocator, env: *const std.process.EnvMap, home: []const u8, stderr: *std.Io.Writer) ![]const u8 {
+    const installed = try std.fs.path.join(allocator, &.{ home, ".local", "bin", if (builtin.os.tag == .windows) "yt-dlp.exe" else "yt-dlp" });
+    return requireProgram(allocator, "yt-dlp", &.{ installed, "/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp" }, env, stderr);
+}
+
+pub fn findDeno(allocator: Allocator, env: *const std.process.EnvMap, stderr: *std.Io.Writer) ![]const u8 {
+    return requireProgram(allocator, "deno", &.{ "/opt/homebrew/bin/deno", "/usr/local/bin/deno" }, env, stderr);
 }
 
 pub fn findFfmpeg(allocator: Allocator, env: *const std.process.EnvMap, stderr: *std.Io.Writer) ![]const u8 {
     return requireProgram(allocator, "ffmpeg", &.{
         "/opt/homebrew/bin/ffmpeg",
         "/usr/local/bin/ffmpeg",
-    }, searchPath(env), stderr);
+    }, env, stderr);
 }
 
 pub fn findFfprobe(allocator: Allocator, env: *const std.process.EnvMap, stderr: *std.Io.Writer) ![]const u8 {
     return requireProgram(allocator, "ffprobe", &.{
         "/opt/homebrew/bin/ffprobe",
         "/usr/local/bin/ffprobe",
-    }, searchPath(env), stderr);
+    }, env, stderr);
 }
 
-fn searchPath(env: *const std.process.EnvMap) []const u8 {
-    return env.get("PATH") orelse if (builtin.os.tag == .windows) "" else "/bin:/usr/bin";
+pub fn findPackageManager(allocator: Allocator, env: *const std.process.EnvMap) !?[]const u8 {
+    if (builtin.os.tag == .macos) {
+        return findExecutable(allocator, "brew", &.{ "/opt/homebrew/bin/brew", "/usr/local/bin/brew" }, null);
+    }
+    if (builtin.os.tag == .windows) {
+        const local = env.get("LOCALAPPDATA") orelse return null;
+        if (!std.fs.path.isAbsolute(local)) return null;
+        const alias = try std.fs.path.join(allocator, &.{ local, "Microsoft", "WindowsApps", "winget.exe" });
+        // App execution aliases are reparse points, so check for existence rather than file kind.
+        std.fs.cwd().access(alias, .{}) catch return null;
+        return alias;
+    }
+    return null;
 }
 
 fn requireProgram(
     allocator: Allocator,
     name: []const u8,
     preferred: []const []const u8,
-    path: ?[]const u8,
+    env: *const std.process.EnvMap,
     stderr: *std.Io.Writer,
 ) ![]const u8 {
+    const path = env.get("PATH") orelse if (builtin.os.tag == .windows) "" else "/bin:/usr/bin";
     if (try findExecutable(allocator, name, preferred, path)) |executable| return executable;
+    if (builtin.os.tag == .windows) {
+        // WinGet links are available as soon as installation finishes, including
+        // to an Allonsy process that inherited the previous PATH from Explorer.
+        const roots = [_]?[]const u8{ env.get("LOCALAPPDATA"), env.get("ProgramFiles") };
+        for (roots) |root| {
+            const directory = root orelse continue;
+            if (!std.fs.path.isAbsolute(directory)) continue;
+            const executable = try std.fmt.allocPrint(allocator, "{s}\\Microsoft\\WinGet\\Links\\{s}.exe", .{ directory, name });
+            if (isExecutable(executable)) return executable;
+            allocator.free(executable);
+        }
+    }
     try stderr.print("Missing required program: {s}. {s}\n", .{
         name,
-        if (builtin.os.tag == .macos) "Run the Allonsy installer again." else "Install it and rerun Allonsy.",
+        if (builtin.os.tag == .macos) "Use Install download tools in the desktop app or run install.sh." else "Install it and rerun Allonsy.",
     });
     try stderr.flush();
     return error.MissingProgram;
@@ -367,6 +395,229 @@ pub fn probeMedia(allocator: Allocator, env: *const std.process.EnvMap, stderr: 
 }
 
 const local_media_formats = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,mpeg,mpegts,flv,ogg,mp3,wav,flac,aac,aiff,ape,amr,ac3,dsf,tta,wv";
+
+pub const H264Encoder = struct {
+    name: []const u8,
+    device: []const []const u8 = &.{},
+    options: []const []const u8,
+    format: []const u8 = "format=nv12",
+
+    pub fn arguments(self: H264Encoder, allocator: Allocator, scaling: ?[]const u8) ![]const []const u8 {
+        const filter = if (scaling) |scale|
+            try std.mem.concat(allocator, u8, &.{ scale, ",", self.format })
+        else
+            self.format;
+        return std.mem.concat(allocator, []const u8, &.{ &.{ "-c:v", self.name, "-vf", filter }, self.options });
+    }
+};
+
+const videotoolbox: H264Encoder = .{
+    .name = "h264_videotoolbox",
+    .options = &.{ "-allow_sw", "0", "-q:v", "65" },
+    .format = "format=yuv420p",
+};
+const nvenc: H264Encoder = .{ .name = "h264_nvenc", .options = &.{ "-rc", "vbr", "-cq", "23", "-b:v", "0" } };
+const qsv: H264Encoder = .{ .name = "h264_qsv", .options = &.{ "-global_quality", "23" } };
+const amf: H264Encoder = .{ .name = "h264_amf", .options = &.{ "-rc", "cqp", "-qp_i", "21", "-qp_p", "23" } };
+const vaapi: H264Encoder = .{
+    .name = "h264_vaapi",
+    .device = &.{ "-vaapi_device", "/dev/dri/renderD128" },
+    .options = &.{ "-rc_mode", "CQP", "-qp", "23" },
+    .format = "format=nv12,hwupload",
+};
+
+/// A compiled-in encoder can still lack an accessible device or driver. Require
+/// a successful small encode before giving it the user's media.
+pub fn detectH264Encoder(allocator: Allocator, env: *const std.process.EnvMap, ffmpeg: []const u8) ?H264Encoder {
+    const candidates: []const H264Encoder = switch (builtin.os.tag) {
+        .macos => &.{videotoolbox},
+        .windows => &.{ nvenc, qsv, amf },
+        .linux => &.{ nvenc, vaapi, qsv, amf },
+        else => return null,
+    };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const seconds = std.time.ns_per_s;
+    const budget = 4 * seconds;
+    var timer = std.time.Timer.start() catch return null;
+    const list = collectMedia(scratch, env, &.{ ffmpeg, "-hide_banner", "-encoders" }, 64 * 1024, seconds) catch return null;
+    for (candidates) |encoder| {
+        if (!listsVideoEncoder(list, encoder.name)) continue;
+        const remaining = budget -| timer.read();
+        if (remaining == 0) return null;
+        const options = encoder.arguments(scratch, null) catch return null;
+        const args = std.mem.concat(scratch, []const u8, &.{
+            &.{ ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin" },
+            encoder.device,
+            &.{ "-f", "lavfi", "-i", "color=size=128x128:rate=24", "-frames:v", "1" },
+            options,
+            &.{ "-f", "null", "-" },
+        }) catch return null;
+        _ = collectMedia(scratch, env, args, 1024, @min(seconds, remaining)) catch continue;
+        return encoder;
+    }
+    return null;
+}
+
+fn listsVideoEncoder(list: []const u8, name: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, list, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t\r");
+        const kind = fields.next() orelse continue;
+        if (!std.mem.startsWith(u8, kind, "V")) continue;
+        if (std.mem.eql(u8, fields.next() orelse continue, name)) return true;
+    }
+    return false;
+}
+
+test "hardware encoding matches exact video encoder names and compatible conversion inputs" {
+    const list = "Encoders:\r\n V....D libx264 (codec h264)\r\n V..... h264_nvenc_other\r\n A..... h264_vaapi\r\n V..... h264_qsv Intel\r\n";
+    try std.testing.expect(listsVideoEncoder(list, "h264_qsv"));
+    try std.testing.expect(!listsVideoEncoder(list, "h264_nvenc"));
+    try std.testing.expect(!listsVideoEncoder(list, "h264_vaapi"));
+    try std.testing.expect(isStandardH264Input("yuv420p\r\nyuv420p\r\n"));
+    try std.testing.expect(!isStandardH264Input("yuv420p\nyuv420p10le\n"));
+    try std.testing.expect(!isStandardH264Input(""));
+}
+
+test "an advertised GPU can fail detection without blocking software conversion" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    var fixture = std.testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const script =
+        \\#!/bin/sh
+        \\case " $* " in
+        \\  *' -encoders '*) printf ' V..... h264_videotoolbox\n V..... h264_nvenc\n' ;;
+        \\  *) test "${LANG:-}" = 'C' ;;
+        \\esac
+    ;
+    try fixture.dir.writeFile(.{ .sub_path = "ffmpeg", .data = script });
+    const file = try fixture.dir.openFile("ffmpeg", .{});
+    defer file.close();
+    try file.chmod(0o755);
+    const executable = try fixture.dir.realpathAlloc(allocator, "ffmpeg");
+    var env = std.process.EnvMap.init(allocator);
+    defer env.deinit();
+    try std.testing.expect(detectH264Encoder(allocator, &env, executable) == null);
+    try env.put("LANG", "C");
+    const selected = detectH264Encoder(allocator, &env, executable) orelse return error.EncoderNotDetected;
+    try std.testing.expectEqualStrings(if (builtin.os.tag == .macos) videotoolbox.name else nvenc.name, selected.name);
+}
+
+pub fn tryHardwareConversion(parent_allocator: Allocator, env: *const std.process.EnvMap, ffmpeg: []const u8, source: []const u8, destination: []const u8) !bool {
+    if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(destination), ".mp4")) return false;
+    var arena = std.heap.ArenaAllocator.init(parent_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const encoder = detectH264Encoder(allocator, env, ffmpeg) orelse return false;
+    var diagnostics: std.Io.Writer.Discarding = .init(&.{});
+    const ffprobe = findFfprobe(allocator, env, &diagnostics.writer) catch return false;
+    const formats = collectMedia(allocator, env, &.{
+        ffprobe, "-v",      "error", "-protocol_whitelist", "file", "-select_streams", "V", "-show_entries", "stream=pix_fmt",
+        "-of",   "csv=p=0", "-i",    source,
+    }, 1024, 3 * std.time.ns_per_s) catch return false;
+    // H.264 hardware settings below preserve the common 8-bit video format.
+    // Keep FFmpeg's normal conversion for other pixel formats and audio files.
+    if (!isStandardH264Input(formats)) return false;
+    return runHardwareConversion(allocator, env, encoder, ffmpeg, source, destination);
+}
+
+fn runHardwareConversion(allocator: Allocator, env: *const std.process.EnvMap, encoder: H264Encoder, ffmpeg: []const u8, source: []const u8, destination: []const u8) !bool {
+    var random: [16]u8 = undefined;
+    std.crypto.random.bytes(&random);
+    const name = ".allonsy-convert-" ++ std.fmt.bytesToHex(random, .lower);
+    const folder = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(destination) orelse return false, name });
+    if (builtin.os.tag == .windows) try std.fs.makeDirAbsolute(folder) else try std.posix.mkdir(folder, 0o700);
+    defer std.fs.deleteTreeAbsolute(folder) catch {};
+    const temporary = try std.fs.path.join(allocator, &.{ folder, "converted.mp4" });
+
+    const options = try encoder.arguments(allocator, null);
+    const args = try std.mem.concat(allocator, []const u8, &.{
+        &.{ ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n" },
+        encoder.device,
+        &.{ "-protocol_whitelist", "file,pipe", "-i", source },
+        options,
+        &.{temporary},
+    });
+    var diagnostics: std.Io.Writer.Discarding = .init(&.{});
+    const status = runHook(allocator, env, args, &diagnostics.writer, .{ .log = &diagnostics.writer, .results_path = "", .live = false }) catch return false;
+    if (status != 0) return false;
+    const result = std.fs.cwd().statFile(temporary) catch return false;
+    if (result.kind != .file or result.size == 0) return false;
+    return publishConversion(temporary, destination);
+}
+
+fn isStandardH264Input(formats: []const u8) bool {
+    var lines = std.mem.tokenizeAny(u8, formats, "\r\n");
+    if (!std.mem.eql(u8, lines.next() orelse return false, "yuv420p")) return false;
+    while (lines.next()) |line| {
+        if (!std.mem.eql(u8, line, "yuv420p")) return false;
+    }
+    return true;
+}
+
+extern "c" fn renamex_np(old: [*:0]const u8, new: [*:0]const u8, flags: c_uint) c_int;
+
+fn publishConversion(temporary: []const u8, destination: []const u8) bool {
+    // Publish the finished encode atomically. A competing conversion or another
+    // program can create the destination after the initial existence check.
+    if (builtin.os.tag == .windows) {
+        const win = std.os.windows;
+        const source = win.sliceToPrefixedFileW(null, temporary) catch return false;
+        const target = win.sliceToPrefixedFileW(null, destination) catch return false;
+        return win.kernel32.MoveFileExW(source.span().ptr, target.span().ptr, 0) != 0;
+    }
+    const source = std.posix.toPosixPath(temporary) catch return false;
+    const target = std.posix.toPosixPath(destination) catch return false;
+    switch (builtin.os.tag) {
+        .macos => return renamex_np(&source, &target, 0x00000004) == 0, // RENAME_EXCL
+        .linux => {
+            const linux = std.os.linux;
+            return linux.renameat2(linux.AT.FDCWD, &source, linux.AT.FDCWD, &target, 1) == 0; // RENAME_NOREPLACE
+        },
+        else => return false,
+    }
+}
+
+test "a failed or superseded hardware conversion never publishes partial output" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    var fixture = std.testing.tmpDir(.{ .iterate = true });
+    defer fixture.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const script =
+        \\#!/bin/sh
+        \\for output; do :; done
+        \\printf 'Encoded' > "$output"
+        \\test "${LANG:-}" = 'C'
+    ;
+    try fixture.dir.writeFile(.{ .sub_path = "ffmpeg", .data = script });
+    const file = try fixture.dir.openFile("ffmpeg", .{});
+    defer file.close();
+    try file.chmod(0o755);
+    const executable = try fixture.dir.realpathAlloc(allocator, "ffmpeg");
+    const directory = try fixture.dir.realpathAlloc(allocator, ".");
+    const output = try std.fs.path.join(allocator, &.{ directory, "output.mp4" });
+    var env = std.process.EnvMap.init(allocator);
+    defer env.deinit();
+
+    try std.testing.expect(!try runHardwareConversion(allocator, &env, videotoolbox, executable, "input.mkv", output));
+    try std.testing.expectError(error.FileNotFound, fixture.dir.statFile("output.mp4"));
+    try env.put("LANG", "C");
+    try std.testing.expect(try runHardwareConversion(allocator, &env, videotoolbox, executable, "input.mkv", output));
+    try std.testing.expectEqualStrings("Encoded", try fixture.dir.readFileAlloc(allocator, "output.mp4", 64));
+    try fixture.dir.writeFile(.{ .sub_path = "output.mp4", .data = "Existing output" });
+    try std.testing.expect(!try runHardwareConversion(allocator, &env, videotoolbox, executable, "input.mkv", output));
+    try std.testing.expectEqualStrings("Existing output", try fixture.dir.readFileAlloc(allocator, "output.mp4", 64));
+
+    var entries = fixture.dir.iterate();
+    while (try entries.next()) |entry| try std.testing.expect(entry.kind == .file);
+}
 
 pub fn extractSubtitle(allocator: Allocator, env: *const std.process.EnvMap, ffmpeg: []const u8, path: []const u8, stream: u32, timeout: u64) ![]u8 {
     var buffer: [32]u8 = undefined;

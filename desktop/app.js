@@ -327,6 +327,7 @@ function renderFile(file) {
   item.actions.append(button("Play", () => playLibraryFile(file), { key: `play-${file.id}` }),
     button("Open file", () => command("open", { id: file.id }), { key: `media-${file.id}` }),
     button("Convert file", () => convertFile(file), { disabled: converting, key: `convert-${file.id}` }),
+    button("Send to phone", () => openTransfer(file), { key: `transfer-${file.id}` }),
     button(!snapshot.platform || snapshot.platform === "macos" ? "Show in Finder" : "Show in folder", () => command("reveal", { id: file.id }), { key: `reveal-${file.id}` }),
     button("Details", () => editDetails(file), { key: `tags-${file.id}` }), favorite);
   return item.item;
@@ -980,6 +981,7 @@ async function showLog(id, { opening = false } = {}) {
 
 function goTo(page) {
   if (page !== "library") closePlayer();
+  if (page !== "library") void closeTransfer();
   const openingLibrary = page === "library" && $("#library").hidden;
   for (const view of $$(".page")) view.hidden = view.id !== page;
   for (const control of $$("[data-page]")) {
@@ -1445,18 +1447,69 @@ $("#close-log").addEventListener("click", () => {
 $("#new-profile").addEventListener("click", () => editProfile());
 $("#backup-save").addEventListener("click", async () => {
   try {
+    const include_playback = $("#backup-playback").checked;
     const output = await request("save_file", { name: "allonsy-backup.json" });
-    if (output) await command("backup_save", { output }, "Backup saved.");
+    if (output) await command("backup_save", { output, ...(include_playback && { include_playback }) }, "Backup saved.");
   } catch (error) {
     notify(error.message ?? String(error), true);
   }
 });
+const backupRestore = $("#backup-restore-form");
+let backupSource = null;
+let backupDestination = null;
+
 $("#backup-restore").addEventListener("click", async () => {
   try {
     const source = await request("choose_file");
-    if (source) await command("backup_restore", { source }, "Backup entries added.");
+    if (!source) return;
+    backupSource = source;
+    backupDestination = null;
+    backupRestore.reset();
+    $("details", backupRestore).open = false;
+    $("#backup-new-root-name").textContent = "";
+    $("#backup-restore-file").textContent = source.split(/[\\/]/).at(-1);
+    backupRestore.hidden = false;
+    $("#backup-restore-title").focus();
   } catch (error) {
     notify(error.message ?? String(error), true);
+  }
+});
+
+$("#backup-new-root").addEventListener("click", async () => {
+  try {
+    const folder = await request("choose_directory");
+    if (!folder) return;
+    backupDestination = folder;
+    $("#backup-new-root-name").textContent = folder;
+  } catch (error) {
+    notify(error.message ?? String(error), true);
+  }
+});
+
+function closeBackupRestore() {
+  backupSource = null;
+  backupDestination = null;
+  backupRestore.hidden = true;
+  $("#backup-restore").focus();
+}
+
+$("#backup-restore-cancel").addEventListener("click", closeBackupRestore);
+backupRestore.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!backupSource) return;
+  const source = backupSource;
+  const remap = $("details", backupRestore).open;
+  const old_root = $("#backup-old-root").value.trim();
+  if (remap && (!old_root || !backupDestination)) {
+    notify("Enter the original folder and choose the new folder.", true);
+    return;
+  }
+  const paths = remap ? { old_root, new_root: backupDestination } : {};
+  event.submitter.disabled = true;
+  try {
+    if (await command("backup_restore", { source, ...paths }, "Backup entries added.") && backupSource === source) closeBackupRestore();
+  } finally {
+    event.submitter.disabled = false;
   }
 });
 $("#cancel-profile").addEventListener("click", closeProfileEditor);
@@ -1581,3 +1634,52 @@ render();
 initializeTray();
 checkForUpdates();
 window.setInterval(checkForUpdates, 1500);
+
+async function checkDownloadTools(operation = "setup_status", interactive = false) {
+  const panel = $("#download-setup");
+  const status = $("#download-setup-status");
+  const help = $("#download-setup-help");
+  const install = $("#setup-install");
+  const guide = $("#setup-guide");
+  const check = $("#setup-check");
+  check.disabled = install.disabled = guide.disabled = true;
+  if (operation === "setup_install") status.textContent = "Installing download tools…";
+  try {
+    const result = await request(operation);
+    panel.hidden = result.missing.length === 0;
+    if (panel.hidden) {
+      if (interactive) {
+        notify("Download tools are ready.");
+        if (!$("#downloads").hidden) sourceField.focus();
+      }
+      return;
+    }
+    status.textContent = `Missing ${result.missing.join(", ")}.`;
+    install.hidden = !result.manager_available;
+    guide.hidden = result.manager_available;
+    if (operation === "setup_install") {
+      help.textContent = "Reopen Allonsy if your package manager has just updated your environment.";
+    } else if (result.platform === "macos") {
+      help.textContent = result.manager_available ? "Allonsy installs the missing tools with Homebrew." : "Install Homebrew, then check again.";
+    } else if (result.platform === "windows") {
+      help.textContent = result.manager_available ? "Install uses WinGet and accepts the tools’ package agreements." : "Set up WinGet with Microsoft App Installer, then check again.";
+    } else {
+      help.textContent = "Install the missing tools with your package manager, then check again.";
+    }
+  } catch (error) {
+    if (interactive) status.textContent = error.message ?? String(error);
+  } finally {
+    check.disabled = install.disabled = guide.disabled = false;
+  }
+}
+
+$("#setup-check").addEventListener("click", () => checkDownloadTools("setup_status", true));
+$("#setup-install").addEventListener("click", () => checkDownloadTools("setup_install", true));
+$("#setup-guide").addEventListener("click", async () => {
+  try {
+    await request("setup_guide");
+  } catch (error) {
+    $("#download-setup-status").textContent = error.message ?? String(error);
+  }
+});
+checkDownloadTools();

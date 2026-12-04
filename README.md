@@ -9,7 +9,32 @@ See the [Allonsy website](https://allonsy.download/) for the desktop and CLI wal
 
 ## Quick start
 
-### Install on macOS
+### Open the desktop app
+
+Download Allonsy for your computer. The [release page](https://github.com/paulbalaji/allonsy/releases/latest)
+also has portable desktop and CLI archives and SHA-256 checksums.
+
+| Platform | Download | Install |
+| --- | --- | --- |
+| macOS Apple Silicon | [Disk image](https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-macos-arm64.dmg) | Open the disk image and drag Allonsy into Applications |
+| macOS Intel | [Disk image](https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-macos-x86_64.dmg) | Open the disk image and drag Allonsy into Applications |
+| Windows x64 | [Installer](https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-windows-x86_64-setup.exe) | Run Setup, then open Allonsy from Start. Setup installs WebView2 when needed |
+| Linux x86-64 | [Archive](https://github.com/paulbalaji/allonsy/releases/latest/download/allonsy-linux-x86_64.tar.gz) | Extract the archive, install WebKitGTK 4.1 (2.40 or later), then open `Allonsy/Allonsy` |
+
+If **Set up download tools** appears, select **Install download tools**. On macOS
+this uses [Homebrew](https://brew.sh/). On Windows it uses [WinGet](https://learn.microsoft.com/windows/package-manager/winget/).
+On Linux, install yt-dlp, FFmpeg (with ffprobe), and Deno through your package
+manager or from their publishers, then select **Check again**.
+
+The public macOS builds lack Developer ID signing and notarization. Windows
+builds lack Authenticode signing. Your system may prompt for approval before
+opening a download. Verify the release checksum first.
+
+Paste a video URL into **Downloads**, add it to the queue, then select **Run queue**.
+Completed files appear in **Library**. Use the CLI and desktop app from the same
+release. They open existing Allonsy 3.x state directly.
+
+### Install the CLI on macOS
 
 On Apple Silicon or Intel, install [Homebrew](https://brew.sh), then run the
 installer from the checkout. Linux users can [build the CLI from source](#build-and-test-from-source).
@@ -33,35 +58,6 @@ allonsy VIDEO_ID
 Files go to `~/Movies` by default. Allonsy resumes partial downloads, skips
 existing results, and embeds available metadata and chapters. Use VLC, IINA,
 or another MKV player to open the files.
-
-### Open the desktop app
-
-Download the archive for your platform from [GitHub Releases](https://github.com/paulbalaji/allonsy/releases/latest).
-Install yt-dlp, FFmpeg, ffprobe, and Deno first. Run `./allonsy doctor` or
-`.\allonsy.exe doctor` from the archive's CLI directory to check tool discovery.
-
-| Platform | Open the app | Requirements |
-| --- | --- | --- |
-| macOS Apple Silicon or Intel | `Allonsy.app` | Use the macOS installer above to set up download tools |
-| Linux x86-64 | `Allonsy/Allonsy` | WebKitGTK 4.1 (2.40 or later) and download tools on `PATH` |
-| Windows x64 | `Allonsy/Allonsy.exe` | Microsoft Edge WebView2 Runtime and download tools on `PATH` |
-
-Use the CLI and desktop app from the same release. The app opens existing
-Allonsy 3.x state directly.
-
-From a Windows archive, run `.\setup-windows.ps1` in PowerShell to install
-download tools through WinGet. If your PowerShell policy blocks the script,
-run the WinGet commands directly.
-
-```powershell
-winget install --exact --source winget --id Microsoft.EdgeWebView2Runtime
-winget install --exact --source winget --id yt-dlp.yt-dlp
-winget install --exact --source winget --id Gyan.FFmpeg
-winget install --exact --source winget --id DenoLand.Deno
-```
-
-Open a new terminal and run `.\cli\allonsy.exe doctor` to check the download
-tools. Run `ffprobe -version` to confirm the library metadata reader is available.
 
 ### Build the macOS desktop app
 
@@ -97,8 +93,13 @@ The screenshots use sample data.
 5. **Search subtitles** opens matching cues from nearby VTT and SRT files.
    Use a language code such as `en-GB` or `eng` to narrow the search. Enable
    **Include embedded text subtitles** to scan tracks with FFmpeg and ffprobe.
-   Embedded track probing has a 30-second budget and can return partial results.
-   Use the library search field to narrow which files it scans.
+   Allonsy caches extracted text locally and rescans modified files. Cold track
+   probing has a 30-second budget and can return partial results. Use the
+   library search field to narrow which files it scans.
+6. Choose **Send to phone** on a library file, then start the share and scan
+   the QR code from your phone on the same private network. The link is valid
+   for ten minutes. Select **Stop sharing** to end it early. Anyone with the
+   active link on that network can download the selected file over local HTTP.
 
 **Profiles** save format, destination, and sign-in settings. Use a hostname or
 an HTTP(S) URL with `*` in its path to apply settings automatically. **Subscriptions**
@@ -224,7 +225,9 @@ search term. Its JSON response reports whether the scan reached the time limit.
 `library bookmarks [QUERY]` finds saved timestamps by label.
 
 Playback positions and bookmarks live in `playback.json` in the state directory.
-Standard backup files cover the existing library, profiles, and subscriptions.
+Allonsy can use hardware encoding for compatible H.264 MP4 previews and library
+conversions. It probes for a working encoder and falls back to FFmpeg's software
+path when hardware encoding is unavailable or fails.
 
 ### Profiles and subscriptions
 
@@ -265,15 +268,26 @@ when a job is retried or resumed.
 
 ```shell
 allonsy backup save allonsy-backup.json
+allonsy backup save-portable allonsy-portable.json
 allonsy backup restore allonsy-backup.json
+allonsy backup restore-moved allonsy-portable.json /old/library /new/library
 ```
 
 Backups include profiles, subscriptions and archives, and the library index.
 Restore adds missing profiles, subscriptions, and file entries. Enable
 checks on restored subscriptions and reattach any local executables.
+Check **Include playback and bookmarks** before saving a desktop backup to
+include them. Media files travel separately. Use **Files moved to a different
+folder** during restore to rebase their paths. Existing playback positions take
+precedence when restoring into a library with saved progress.
 Keep backup files private if your profiles include sign-in settings.
 
 ## Update
+
+For desktop, get the latest installer or archive from the [download page](https://allonsy.download/)
+and replace the existing app. Your queue and media files stay in place.
+
+For a CLI installed from source, update the checkout and run the installer again.
 
 ```shell
 cd /path/to/allonsy
@@ -287,7 +301,7 @@ again to update the desktop build.
 
 ## Dependency and supply-chain model
 
-The installer checks the Zig archive against a pinned SHA-256 digest from the
+The source CLI installer checks the Zig archive against a pinned SHA-256 digest from the
 official release index. It installs current runtime dependencies from Homebrew
 and PyPI. uv fetches a managed Python 3.13 runtime for `yt-dlp` from Astral's
 `python-build-standalone` project. Current dependency releases keep extractors

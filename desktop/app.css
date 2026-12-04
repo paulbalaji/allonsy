@@ -79,6 +79,10 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 .section-heading { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
 .auxiliary { margin-top: 17px; padding: 16px; }
 .auxiliary > button[type=submit] { margin-top: 14px; }
+#download-setup { margin-bottom: 16px; border-left: 3px solid var(--mint); }
+#download-setup-help { margin-top: 8px; color: var(--muted); }
+.backup-playback { display: inline-flex; align-items: center; gap: 6px; }
+.backup-roots { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-top: 10px; }
 .empty { padding: 26px 17px; color: var(--muted); }
 .rows { background: var(--sidebar); }
 .row { display: flex; justify-content: space-between; align-items: center; min-height: 60px; gap: 15px; padding: 12px 15px; }
@@ -176,6 +180,15 @@ input[type=checkbox] { width: 15px; min-height: 15px; height: 15px; padding: 0; 
 #media .actions { max-width: 58%; }
 #media .favorite-button { font-size: 17px; line-height: 1; padding-inline: 8px; }
 #media .favorite-button[aria-pressed="true"] { color: var(--mint); }
+#phone-transfer { width: min(420px, calc(100vw - 28px)); color: var(--text); background: var(--panel); border: 1px solid var(--line-strong); border-radius: 6px; padding: 20px; }
+#phone-transfer::backdrop { background: rgb(0 0 0 / 65%); }
+#phone-transfer-file { color: var(--mint); margin: 4px 0 14px; overflow-wrap: anywhere; }
+#phone-transfer-settings > p, #phone-transfer-result > p { margin: 0 0 12px; color: var(--muted); }
+#phone-transfer .actions { margin-top: 14px; }
+#phone-transfer-code { display: block; width: min(230px, 100%); height: auto; margin: 0 auto 14px; image-rendering: pixelated; }
+#phone-transfer-url, #phone-transfer-countdown { font-family: var(--mono); }
+#phone-transfer-countdown { margin-right: auto; color: var(--muted); }
+#phone-transfer-status:not(:empty) { margin-top: 10px; color: var(--muted); }
 button[aria-pressed="true"] { border-color: var(--mint); }
 #log-lines { max-height: 280px; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; padding: 11px; background: var(--input); border-radius: 4px; font: 12px/1.55 var(--mono); }
 @media (max-width: 850px) {

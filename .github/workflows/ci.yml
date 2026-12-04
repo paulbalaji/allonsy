@@ -30,6 +30,7 @@ jobs:
       - name: Validate shell syntax
         run: |
           bash -n install.sh
+          bash -n desktop/package-macos.sh
           bash -n desktop/sign-macos.sh
       - name: Set up Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -53,6 +54,7 @@ jobs:
           zig test -target native-macos.11.0 -lc src/desktop.zig
           python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy.app/Contents/MacOS/allonsy-engine
           python3 tests/player.py zig-out/Allonsy.app/Contents/MacOS/allonsy-engine zig-out/Allonsy.app/Contents/MacOS/Allonsy
+          python3 tests/transfer.py zig-out/Allonsy.app/Contents/MacOS/allonsy-engine
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |
@@ -65,6 +67,7 @@ jobs:
           zig test -lc src/desktop.zig
           ALLONSY_TEST_FFPROBE=1 python3 tests/desktop.py zig-out/bin/allonsy zig-out/Allonsy/allonsy-engine
           xvfb-run -a python3 tests/player.py zig-out/Allonsy/allonsy-engine zig-out/Allonsy/Allonsy
+          python3 tests/transfer.py zig-out/Allonsy/allonsy-engine
       - name: Test Linux XEmbed tray lifecycle
         if: runner.os == 'Linux'
         run: |
@@ -102,6 +105,18 @@ jobs:
         with:
           name: ${{ steps.package.outputs.name }}
           path: zig-out/${{ steps.package.outputs.name }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Package macOS disk image
+        if: runner.os == 'macOS'
+        run: bash desktop/package-macos.sh zig-out/Allonsy.app "zig-out/${{ steps.package.outputs.name }}.dmg"
+      - name: Upload macOS disk image
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.package.outputs.name }}-disk-image
+          path: zig-out/${{ steps.package.outputs.name }}.dmg
           if-no-files-found: error
           compression-level: 0
 
@@ -163,6 +178,7 @@ jobs:
           $env:ALLONSY_TEST_FFPROBE = '1'
           python tests/desktop.py zig-out/bin/allonsy.exe zig-out/Allonsy/allonsy-engine.exe
           python tests/windows.py zig-out/bin/allonsy.exe zig-out/Allonsy/allonsy-engine.exe zig-out/windows-downloader.exe
+          python tests/transfer.py zig-out/Allonsy/allonsy-engine.exe
       - name: Launch WebView2 desktop app
         timeout-minutes: 2
         run: |
@@ -174,11 +190,40 @@ jobs:
           Copy-Item LICENSE zig-out/Allonsy/
           Copy-Item desktop/setup-windows.ps1 zig-out/Allonsy/
           Compress-Archive -Path zig-out/Allonsy -DestinationPath zig-out/allonsy-windows-x86_64.zip
+      - name: Build and test Windows installer
+        timeout-minutes: 6
+        run: |
+          $bootstrapper = 'zig-out/MicrosoftEdgeWebview2Setup.exe'
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrapper
+          $signature = Get-AuthenticodeSignature -LiteralPath $bootstrapper
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+            throw 'WebView2 bootstrapper is missing a valid Microsoft signature'
+          }
+          [xml]$project = Get-Content desktop/windows/Allonsy.csproj
+          $version = $project.Project.PropertyGroup.Version
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          & $compiler "/DAllonsyVersion=$version" desktop/windows/Allonsy.iss
+          $destination = Join-Path $env:RUNNER_TEMP 'Allonsy installer test'
+          $setup = Start-Process zig-out/allonsy-windows-x86_64-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$destination`"" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Setup exited with code $($setup.ExitCode)" }
+          $env:XDG_STATE_HOME = Join-Path $env:RUNNER_TEMP 'Allonsy installer test state'
+          $installed = Start-Process (Join-Path $destination 'Allonsy.exe') -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($installed.ExitCode -ne 0) { throw "Installed app exited with code $($installed.ExitCode)" }
+          $uninstall = Start-Process (Join-Path $destination 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path (Join-Path $destination 'Allonsy.exe'))) { throw 'Uninstall failed' }
       - name: Upload package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: allonsy-windows-x86_64
           path: zig-out/allonsy-windows-x86_64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: allonsy-windows-x86_64-installer
+          path: zig-out/allonsy-windows-x86_64-setup.exe
           if-no-files-found: error
           compression-level: 0
 
@@ -296,4 +341,4 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run ShellCheck
-        run: shellcheck install.sh desktop/sign-macos.sh
+        run: shellcheck install.sh desktop/package-macos.sh desktop/sign-macos.sh
