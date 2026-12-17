@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -91,7 +92,20 @@ def exercise_player(engine, directory, host, *, base_env=None, helpers=None, vid
     captions = b"WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nFixture caption\n"
     audio.with_suffix(".vtt").write_bytes(b"Not a WebVTT subtitle")
     audio.with_suffix(".en-GB.vtt").write_bytes(captions)
-    endpoint = open_player(import_file(audio))
+    audio_id = import_file(audio)
+    if os.name == "posix":
+        # A read-only stdout rejects the receipt. The engine must reap the worker before exiting.
+        with open(os.devnull, "rb") as unwritable:
+            with subprocess.Popen([str(engine)], env=env, stdin=subprocess.PIPE, stdout=unwritable,
+                                  start_new_session=True) as process:
+                process.communicate(json.dumps({"op": "player_open", "id": audio_id}).encode(), timeout=10)
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError("Player survived a failed receipt write")
+    endpoint = open_player(audio_id)
     try:
         state = wait_ready(endpoint)
         assert state["type"] == "audio/wav" and state["subtitle"] is True
