@@ -179,7 +179,8 @@ pub const Store = struct {
         var buffer: [4096]u8 = undefined;
         var output = try self.directory.atomicFile(filename, .{ .mode = 0o600, .write_buffer = &buffer });
         defer output.deinit();
-        try std.json.Stringify.value(document, .{ .whitespace = .indent_2 }, &output.file_writer.interface);
+        // Optional fields in the private state documents default to null.
+        try std.json.Stringify.value(document, .{ .emit_null_optional_fields = false }, &output.file_writer.interface);
         try output.file_writer.interface.writeByte('\n');
         try output.flush();
         try output.file_writer.file.sync();
@@ -244,10 +245,10 @@ test "state round trips all collections and advances identifiers across writes" 
 
     var reloaded = try store.load(allocator);
     try std.testing.expectEqual(@as(u64, 3), reloaded.next_id);
-    try std.testing.expectEqualStrings("hHAziowW_Vg", reloaded.jobs.items[0].sources[0]);
-    try std.testing.expectEqualStrings("music", reloaded.profiles.items[0].name);
-    try std.testing.expectEqualStrings("music", reloaded.subscriptions.items[0].profile.?);
-    try std.testing.expectEqualStrings("/tmp/a video.mkv", reloaded.media.items[0].path);
+    try std.testing.expectEqualDeep(state.jobs.items, reloaded.jobs.items);
+    try std.testing.expectEqualDeep(state.profiles.items, reloaded.profiles.items);
+    try std.testing.expectEqualDeep(state.subscriptions.items, reloaded.subscriptions.items);
+    try std.testing.expectEqualDeep(state.media.items, reloaded.media.items);
 
     reloaded.jobs.items[0].status = .complete;
     reloaded.jobs.items[0].exit_code = 0;
