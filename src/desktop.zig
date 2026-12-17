@@ -115,7 +115,9 @@ pub fn main() void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    var stdout = std.fs.File.stdout().writerStreaming(&.{});
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.fs.File.stdout().writerStreaming(&buffer);
+    defer stdout.interface.flush() catch {};
     var messages: std.Io.Writer.Allocating = .init(allocator);
     defer messages.deinit();
     const args = std.process.argsAlloc(allocator) catch return;

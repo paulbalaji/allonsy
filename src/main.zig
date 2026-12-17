@@ -7,9 +7,8 @@ const workflow = @import("workflow.zig");
 pub fn main() u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    var stdout = std.fs.File.stdout().writerStreaming(&.{});
     var stderr = std.fs.File.stderr().writerStreaming(&.{});
-    return run(arena.allocator(), &stdout.interface, &stderr.interface) catch |err| {
+    return run(arena.allocator(), &stderr.interface) catch |err| {
         if (err != error.MissingProgram and err != error.Reported) {
             stderr.interface.print("allonsy: {s}\n", .{@errorName(err)}) catch {};
         }
@@ -17,9 +16,14 @@ pub fn main() u8 {
     };
 }
 
-fn run(allocator: std.mem.Allocator, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
+fn run(allocator: std.mem.Allocator, stderr: *std.Io.Writer) !u8 {
     const args = try std.process.argsAlloc(allocator);
     const action = try cli.parse(allocator, args[1..]);
+    // Batch reports without delaying live download, hook or diagnostic output.
+    var buffer: [4096]u8 = undefined;
+    const batch = action == .library or (action == .queue and action.queue == .list);
+    var output = std.fs.File.stdout().writerStreaming(if (batch) &buffer else &.{});
+    const stdout = &output.interface;
     switch (action) {
         .help => |help| {
             try stdout.writeAll(help);
@@ -61,7 +65,7 @@ fn run(allocator: std.mem.Allocator, stdout: *std.Io.Writer, stderr: *std.Io.Wri
 
     var app = try workflow.App.init(allocator, &env, home, stdout, stderr);
     defer app.store.close();
-    return switch (action) {
+    const status = try switch (action) {
         .download => |request| app.downloadNow(request),
         .queue => |command| app.queue(command),
         .library => |command| app.library(command),
@@ -70,6 +74,8 @@ fn run(allocator: std.mem.Allocator, stdout: *std.Io.Writer, stderr: *std.Io.Wri
         .backup => |command| app.backup(command),
         else => unreachable,
     };
+    try stdout.flush();
+    return status;
 }
 
 test {
