@@ -909,14 +909,26 @@ pub const App = struct {
     }
 
     pub fn searchBookmarks(self: App, query: []const u8) ![]playback.Hit {
-        const guard = try self.store.lock();
-        defer guard.close();
-        const data = try self.store.load(self.allocator);
-        const items = try playback.load(self.store, self.allocator);
+        const data, const items = blk: {
+            const guard = try self.store.lock();
+            defer guard.close();
+            break :blk .{ try self.store.load(self.allocator), try playback.load(self.store, self.allocator) };
+        };
+        // Only index files with bookmarks, even when the library is much larger.
+        var catalog: std.AutoHashMapUnmanaged(u64, ?[]const u8) = .empty;
+        defer catalog.deinit(self.allocator);
+        for (items.items) |entry| {
+            if (entry.bookmarks.len != 0) try catalog.put(self.allocator, entry.id, null);
+        }
+        if (catalog.count() == 0) return &.{};
+        for (data.media.items) |item| {
+            const path = catalog.getPtr(item.id) orelse continue;
+            if (path.* == null) path.* = item.path;
+        }
         var hits: std.ArrayList(playback.Hit) = .empty;
         for (items.items) |entry| {
-            const index = indexOfId(state.Media, data.media.items, entry.id) orelse continue;
-            if (!eq(u8, data.media.items[index].path, entry.path)) continue;
+            const path = catalog.get(entry.id) orelse null;
+            if (!eq(u8, path orelse continue, entry.path)) continue;
             for (entry.bookmarks) |mark| {
                 if (std.ascii.indexOfIgnoreCase(mark.label, query) == null) continue;
                 try hits.append(self.allocator, .{ .id = entry.id, .position_ms = mark.position_ms, .label = mark.label });

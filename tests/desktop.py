@@ -144,6 +144,7 @@ def main():
         state_before_playback = state_file.read_bytes()
         assert request("playback_details", id=media_id)["data"]["position_ms"] == 0
         assert request("playback_position", id=media_id, position_ms=2500)["ok"]
+        assert json.loads(run_cli("library", "bookmarks")) == []
         assert request("playback_bookmark", id=media_id, position_ms=1250, name=" Tide notes ")["ok"]
         assert request("playback_bookmark", id=media_id, position_ms=6000, name="Harbour")["ok"]
         assert request("playback_position", id=99999, position_ms=2500)["ok"] is False
@@ -279,6 +280,20 @@ def main():
             assert metadata["streams"][0]["codec_name"] == "pcm_s16le"
             assert metadata["streams"][0]["channels"] == 1
             print("FFprobe metadata is available through both the CLI and desktop engine")
+
+        # Bookmark search follows playback order and skips forgotten or replaced media.
+        state = Path(directory) / "bookmark-search" / "allonsy"
+        state.mkdir(parents=True)
+        env["XDG_STATE_HOME"] = str(state.parent)
+        media = [{"id": i, "path": str(state / f"{i}.mkv")} for i in range(1, 5)]
+        entries = [dict(item, bookmarks=[{"position_ms": 1, "label": "Note"}]) for item in reversed(media)]
+        (state / "playback.json").write_text(json.dumps({"version": 1, "entries": entries}))
+        del media[2]
+        media[1]["path"] = str(state / "new.mkv")
+        (state / "state.json").write_text(json.dumps({"version": 1, "next_id": 5, "media": media}))
+        hits = json.loads(run_cli("library", "bookmarks", "note"))
+        assert [hit["id"] for hit in hits] == [4, 1]
+        assert request("library_search_bookmarks", source="note")["data"] == hits
         print("Desktop engine and CLI share queue, profiles, subscriptions, and library")
 
 
