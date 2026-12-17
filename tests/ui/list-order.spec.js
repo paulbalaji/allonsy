@@ -69,3 +69,28 @@ test("groups files by live modification day and keeps missing dates last", async
   await expect(titles).toHaveText(["New.mkv", "Latest.mkv", "Earlier.mkv", "Missing.mkv"]);
   expect(desktop.calls).toEqual([{ op: "library_dates" }, { op: "library_dates" }]);
 });
+
+test("queue progress keeps library rows intact while file and source changes refresh them", async ({ page, desktop }) => {
+  const view = jobView(7, "https://media.example.test/playlist");
+  view.job.status = "running";
+  desktop.state.worker_active = true;
+  desktop.state.jobs = [view];
+  const file = { id: 1, job_id: 7, path: "/fixture/Track.mkv" };
+  desktop.state.media = [file];
+  await page.getByRole("button", { name: "Library", exact: true }).click();
+  const favorite = page.getByRole("button", { name: "Add favorite" });
+  await expect(favorite).toBeVisible();
+  const original = await favorite.elementHandle();
+
+  view.progress = 42;
+  await expect(page.locator("#jobs progress")).toHaveJSProperty("value", 42);
+  expect(await original.evaluate(button => button.isConnected)).toBe(true);
+
+  file.favorite = true;
+  await expect(page.getByRole("button", { name: "Remove favorite" })).toBeVisible();
+  await page.getByLabel("Group by").selectOption("source");
+  const heading = page.locator("#media .library-group");
+  await expect(heading).toHaveText(view.job.sources[0]);
+  desktop.state.jobs = [];
+  await expect(heading).toHaveText("Imported files");
+});
