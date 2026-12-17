@@ -65,6 +65,27 @@ grep -Fq 'Missing required program: yt-dlp' "$fixture/stderr"
 [[ -z $("$allonsy" profile list) ]]
 [[ -z $("$allonsy" library list) ]]
 
+# A stalled reader must not block queue controls or other users of state.lock.
+XDG_STATE_HOME="$fixture/slow-reader" python3 - "$allonsy" <<'PY'
+import fcntl, json, os, pathlib, select, subprocess, sys
+
+store = pathlib.Path(os.environ["XDG_STATE_HOME"], "allonsy")
+store.mkdir(parents=True)
+large = "x" * (512 * 1024)
+state = dict(version=1, next_id=3, jobs=[dict(id=1, sources=[large], options={})],
+             media=[dict(id=2, path=large)], subscriptions=[dict(name="feed", source=large)],
+             profiles=[dict(name=large, options={}), dict(name="test", options=dict(format=large))])
+(store / "state.json").write_text(json.dumps(state))
+for command in ("queue list", "library list", "subscription list", "profile list", "profile show test"):
+    with subprocess.Popen([sys.argv[1], *command.split()], stdout=subprocess.PIPE) as listing:
+        assert select.select([listing.stdout], [], [], 10)[0], command
+        assert listing.poll() is None, command
+        with (store / "state.lock").open() as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        output, _ = listing.communicate(timeout=10)
+        assert listing.returncode == 0 and large.encode() in output, command
+PY
+
 # Linux can find all the stub dependencies on PATH without a system install.
 if [[ $(uname -s) == Linux ]]; then
   export XDG_STATE_HOME="$fixture/download-state"
