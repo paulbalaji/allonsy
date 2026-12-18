@@ -24,6 +24,10 @@ pub const SubtitleHit = struct {
     id: u64,
     track: []const u8,
     seconds: f64,
+
+    fn newestFirst(_: void, first: SubtitleHit, second: SubtitleHit) bool {
+        return first.id > second.id;
+    }
 };
 
 pub const SubtitleSearch = struct {
@@ -64,6 +68,9 @@ pub fn searchSubtitles(allocator: Allocator, items: []const state.Media, query: 
             const tag = if (exact == null and base != null) stem[base.?.len + 1 ..] else "und";
             if (!languageMatches(tag, language)) continue;
             const ids = exact orelse folder.value_ptr.get(base orelse continue) orelse continue;
+            for (ids.items) |id| {
+                if (!seen.contains(id)) break;
+            } else continue;
             const path = try std.fs.path.join(allocator, &.{ folder.key_ptr.*, entry.name });
             defer allocator.free(path);
             const seconds = matchingCaption(path, phrase, buffer) orelse continue;
@@ -74,12 +81,30 @@ pub fn searchSubtitles(allocator: Allocator, items: []const state.Media, query: 
             }
         }
     }
-    std.mem.sort(SubtitleHit, results.items, {}, struct {
-        fn lessThan(_: void, first: SubtitleHit, second: SubtitleHit) bool {
-            return first.id > second.id;
-        }
-    }.lessThan);
+    std.mem.sort(SubtitleHit, results.items, {}, SubtitleHit.newestFirst);
     return results.toOwnedSlice(allocator);
+}
+
+test "multiple matching tracks report each exact-stem item once, newest first" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    for ([_][]const u8{ "talk.en.srt", "talk.en.vtt" }) |name| {
+        try temp.dir.writeFile(.{ .sub_path = name, .data = "00:02.500 --> 00:04.000\nneedle" });
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = try temp.dir.realpathAlloc(allocator, ".");
+    const items = [_]state.Media{
+        .{ .id = 1, .path = try std.fs.path.join(allocator, &.{ root, "talk.mkv" }) },
+        .{ .id = 2, .path = try std.fs.path.join(allocator, &.{ root, "talk.en.mkv" }) },
+        .{ .id = 3, .path = try std.fs.path.join(allocator, &.{ root, "talk.en.mp4" }) },
+    };
+    const hits = try searchSubtitles(allocator, &items, "needle", "");
+    try std.testing.expectEqual(2, hits.len);
+    try std.testing.expectEqual(3, hits[0].id);
+    try std.testing.expectEqual(2, hits[1].id);
+    try std.testing.expectEqualStrings(hits[0].track, hits[1].track);
 }
 
 fn languageMatches(tag: []const u8, requested: []const u8) bool {
@@ -152,11 +177,7 @@ pub fn searchEmbedded(
             break;
         }
     }
-    std.mem.sort(SubtitleHit, hits.items, {}, struct {
-        fn lessThan(_: void, first: SubtitleHit, second: SubtitleHit) bool {
-            return first.id > second.id;
-        }
-    }.lessThan);
+    std.mem.sort(SubtitleHit, hits.items, {}, SubtitleHit.newestFirst);
     return .{ .hits = try hits.toOwnedSlice(allocator), .complete = scan.read() < time_limit };
 }
 
@@ -241,18 +262,38 @@ fn matchingCaption(path: []const u8, phrase: []const u8, buffer: []u8) ?f64 {
 fn findCaption(text: []const u8, phrase: []const u8) ?f64 {
     if (!std.unicode.utf8ValidateSlice(text)) return null;
     var lines = std.mem.splitScalar(u8, text, '\n');
-    var cue: ?f64 = null;
+    var timestamp: ?[]const u8 = null;
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) {
-            cue = null;
+            timestamp = null;
         } else if (std.mem.indexOf(u8, line, " --> ")) |arrow| {
-            cue = captionSeconds(line[0..arrow]);
-        } else if (cue != null and std.ascii.indexOfIgnoreCase(line, phrase) != null) {
-            return cue;
+            timestamp = line[0..arrow];
+        } else if (timestamp) |start| {
+            if (std.ascii.indexOfIgnoreCase(line, phrase) == null) continue;
+            if (captionSeconds(start)) |seconds| return seconds;
+            timestamp = null;
         }
     }
     return null;
+}
+
+test "subtitle search skips malformed and expired cues before the first valid match" {
+    const text =
+        \\00:00:01.000 --> 00:00:02.000
+        \\other words
+        \\
+        \\needle
+        \\00:00:60,000 --> 00:01:01,000
+        \\needle
+        \\00:01:02,500 --> 00:01:04,000
+        \\second line
+        \\NEEDLE
+        \\00:01:05,000 --> 00:01:06,000
+        \\needle
+    ;
+    try std.testing.expectEqual(@as(?f64, 62.5), findCaption(text, "needle"));
+    try std.testing.expectEqual(null, findCaption(text ++ "\xff", "needle"));
 }
 
 fn captionSeconds(timestamp: []const u8) ?f64 {
