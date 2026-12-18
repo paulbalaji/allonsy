@@ -161,9 +161,7 @@ pub const App = struct {
     }
 
     pub fn inspectionOptions(self: App, source: []const u8, name: ?[]const u8, options: download.Options) !download.Options {
-        const guard = try self.store.lock();
-        defer guard.close();
-        const data = try self.store.load(self.allocator);
+        const data = try self.readState();
         const merged = try self.applyProfile(data, name, &.{source}, options);
         return .{
             .cookies_file = if (merged.cookies_file) |file| try paths.absolute(self.allocator, self.home, file) else null,
@@ -183,6 +181,16 @@ pub const App = struct {
         switch (command) {
             .add => |request| {
                 _ = try self.enqueue(request);
+                return 0;
+            },
+            .list => {
+                const data = try self.readState();
+                for (data.jobs.items) |job| {
+                    try self.stdout.print("{d}\t{s}", .{ job.id, @tagName(job.status) });
+                    if (job.exit_code) |status| try self.stdout.print(" ({d})", .{status});
+                    for (job.sources) |source| try self.stdout.print("\t{s}", .{source});
+                    try self.stdout.writeByte('\n');
+                }
                 return 0;
             },
             .run => |id| return self.runQueue(id),
@@ -209,12 +217,6 @@ pub const App = struct {
         defer guard.close();
         var data = try self.store.load(self.allocator);
         switch (command) {
-            .list => for (data.jobs.items) |job| {
-                try self.stdout.print("{d}\t{s}", .{ job.id, @tagName(job.status) });
-                if (job.exit_code) |status| try self.stdout.print(" ({d})", .{status});
-                for (job.sources) |source| try self.stdout.print("\t{s}", .{source});
-                try self.stdout.writeByte('\n');
-            },
             .retry_failed => {
                 var count: usize = 0;
                 for (data.jobs.items) |*job| {
@@ -518,16 +520,23 @@ pub const App = struct {
     }
 
     pub fn profile(self: App, command: cli.ProfileAction) !u8 {
+        if (command == .list) {
+            const data = try self.readState();
+            for (data.profiles.items) |item| try self.stdout.print("{s}\n", .{item.name});
+            return 0;
+        }
+        if (command == .show) {
+            const data = try self.readState();
+            const index = indexOfName(state.Profile, data.profiles.items, command.show) orelse
+                return self.report("Profile '{s}' does not exist", .{command.show});
+            try self.stdout.print("{f}\n", .{std.json.fmt(data.profiles.items[index].options, .{ .whitespace = .indent_2, .emit_null_optional_fields = false })});
+            return 0;
+        }
         const guard = try self.store.lock();
         defer guard.close();
         var data = try self.store.load(self.allocator);
         switch (command) {
-            .list => for (data.profiles.items) |item| try self.stdout.print("{s}\n", .{item.name}),
-            .show => |name| {
-                const index = indexOfName(state.Profile, data.profiles.items, name) orelse
-                    return self.report("Profile '{s}' does not exist", .{name});
-                try self.stdout.print("{f}\n", .{std.json.fmt(data.profiles.items[index].options, .{ .whitespace = .indent_2, .emit_null_optional_fields = false })});
-            },
+            .list, .show => unreachable,
             .set => |request| {
                 var options = request.options;
                 if (options.output_dir) |dir| options.output_dir = try paths.absolute(self.allocator, self.home, dir);
@@ -575,13 +584,17 @@ pub const App = struct {
             const reconciliation = try self.enqueueReconciliation(command.reconcile);
             return self.runJobs(runner, &.{reconciliation.id}, reconciliation.programs);
         }
+        if (command == .list) {
+            const data = try self.readState();
+            for (data.subscriptions.items) |item| {
+                try self.stdout.print("{s}\tevery {d}h\t{s}{s}\n", .{ item.name, item.every_hours, item.source, if (item.enabled) "" else "\tpaused" });
+            }
+            return 0;
+        }
         const guard = try self.store.lock();
         defer guard.close();
         var data = try self.store.load(self.allocator);
         switch (command) {
-            .list => for (data.subscriptions.items) |item| {
-                try self.stdout.print("{s}\tevery {d}h\t{s}{s}\n", .{ item.name, item.every_hours, item.source, if (item.enabled) "" else "\tpaused" });
-            },
             .add => |request| {
                 if (indexOfName(state.Subscription, data.subscriptions.items, request.name) != null) {
                     return self.report("Subscription '{s}' already exists", .{request.name});
@@ -611,7 +624,7 @@ pub const App = struct {
                 data.subscriptions.items[index].enabled = request.enabled;
                 try self.store.save(data);
             },
-            .run, .reconcile => unreachable,
+            .list, .run, .reconcile => unreachable,
         }
         return 0;
     }
@@ -714,10 +727,8 @@ pub const App = struct {
             .search_embedded_subtitles => |request| try writeJson(self.stdout, try self.searchEmbeddedSubtitles(request.query, request.language, request.file_query, null)),
             .bookmarks => |query| try writeJson(self.stdout, try self.searchBookmarks(query orelse "")),
             .list => |query| {
-                const guard = try self.store.lock();
-                defer guard.close();
-                const data = try self.store.load(self.allocator);
-                for (data.media.items) |item| {
+                const catalog = try self.libraryDocument();
+                for (catalog.media) |item| {
                     if (query) |term| {
                         if (!matchesMedia(item, term)) continue;
                     }
@@ -940,12 +951,15 @@ pub const App = struct {
         return dates.toOwnedSlice(self.allocator);
     }
 
+    /// Read a snapshot without holding the state lock during output.
+    pub fn readState(self: App) !state.State {
+        const guard = try self.store.lock();
+        defer guard.close();
+        return self.store.load(self.allocator);
+    }
+
     fn libraryDocument(self: App) !LibraryDocument {
-        return .{ .media = blk: {
-            const guard = try self.store.lock();
-            defer guard.close();
-            break :blk (try self.store.load(self.allocator)).media.items;
-        } };
+        return .{ .media = (try self.readState()).media.items };
     }
 
     pub fn exportLibrary(self: App, destination: []const u8) !void {

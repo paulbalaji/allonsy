@@ -115,7 +115,9 @@ pub fn main() void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    var stdout = std.fs.File.stdout().writerStreaming(&.{});
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.fs.File.stdout().writerStreaming(&buffer);
+    defer stdout.interface.flush() catch {};
     var messages: std.Io.Writer.Allocating = .init(allocator);
     defer messages.deinit();
     const args = std.process.argsAlloc(allocator) catch return;
@@ -397,11 +399,7 @@ fn respond(output: *std.Io.Writer, data: anytype) !void {
 }
 
 fn snapshot(app: App, output: *std.Io.Writer) !void {
-    const data = read_state: {
-        const lock = try app.store.lock();
-        defer lock.close();
-        break :read_state try app.store.load(app.allocator);
-    };
+    const data = try app.readState();
     const worker_active = check_worker: {
         const runner = app.store.lockRunner() catch |err| switch (err) {
             error.WouldBlock => break :check_worker true,

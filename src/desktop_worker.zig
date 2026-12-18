@@ -29,6 +29,7 @@ pub fn open(allocator: std.mem.Allocator, argument: []const u8, request: anytype
     const receipt = try response.interface.takeDelimiterExclusive('\n');
     if (receipt.len == 0) return error.NoWorkerReceipt;
     try output.writeAll(receipt);
+    try output.flush();
     process.stdout.?.close();
     process.stdout = null;
     if (builtin.os.tag == .windows) {
