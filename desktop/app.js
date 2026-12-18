@@ -11,7 +11,8 @@ const sizeFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }
 const displayOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const fileDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
 let snapshot = { jobs: [], media: [], profiles: [], subscriptions: [], worker_active: false, destination: "~/Movies" };
-let lastSnapshot = "";
+let lastState = "";
+let lastLibrary = "";
 let refreshing = false;
 let running = false;
 let currentLog = null;
@@ -81,12 +82,18 @@ async function refresh() {
   refreshing = true;
   try {
     const data = await request("snapshot");
-    const serialized = JSON.stringify(data);
-    if (serialized !== lastSnapshot) {
-      lastSnapshot = serialized;
-      snapshot = data;
-      render();
-    }
+    const { media, home, platform, ...state } = data;
+    const serialized = JSON.stringify(state);
+    const library = JSON.stringify({ media, home, platform });
+    if (serialized === lastState && library === lastLibrary) return;
+
+    // Source groups also depend on jobs, which can disappear without removing their files.
+    const updateLibrary = library !== lastLibrary || $("#library-group").value === "source";
+    lastState = serialized;
+    lastLibrary = library;
+    snapshot = data;
+    render();
+    if (updateLibrary) renderLibrary();
   } catch (error) {
     notify(error.message ?? String(error), true);
   } finally {
@@ -248,7 +255,6 @@ function render() {
     return item.item;
   });
   rows("#subscription-list", subscriptions, "No subscription sources yet.");
-  renderLibrary();
 }
 
 function fillProfiles() {
@@ -1641,6 +1647,7 @@ $("#tray-enabled").addEventListener("change", async event => {
 });
 
 render();
+renderLibrary();
 initializeTray();
 checkForUpdates();
 window.setInterval(checkForUpdates, 1500);
