@@ -408,15 +408,14 @@ fn snapshot(app: App, output: *std.Io.Writer) !void {
         runner.close();
         break :check_worker false;
     };
-    const JobView = struct { job: state.Job, progress: ?f64, playlist_position: ?PlaylistPosition };
+    const JobView = struct { job: *const state.Job, progress: ?f64 = null, playlist_position: ?PlaylistPosition = null };
     const jobs = try app.allocator.alloc(JobView, data.jobs.items.len);
-    for (jobs, data.jobs.items) |*view, job| {
-        const log = if (job.status == .running) try readLog(app, job.id, 16 * 1024) else "";
-        view.* = .{
-            .job = job,
-            .progress = findProgress(log),
-            .playlist_position = findPlaylistPosition(log),
-        };
+    for (jobs, data.jobs.items) |*view, *job| {
+        view.* = .{ .job = job };
+        if (job.status != .running) continue;
+        const log = try readLog(app, job.id, 16 * 1024);
+        view.progress = findProgress(log);
+        view.playlist_position = findPlaylistPosition(log);
     }
     try respond(output, .{
         .jobs = jobs,
