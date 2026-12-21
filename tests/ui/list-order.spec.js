@@ -91,6 +91,13 @@ test("queue progress keeps library rows intact while file and source changes ref
   await page.getByLabel("Group by").selectOption("source");
   const heading = page.locator("#media .library-group");
   await expect(heading).toHaveText(view.job.sources[0]);
+  const grouped = await heading.elementHandle();
+  view.progress = 61;
+  await expect(page.locator("#jobs progress")).toHaveJSProperty("value", 61);
+  expect(await grouped.evaluate(node => node.isConnected)).toBe(true);
+
+  view.job.sources[0] = "https://media.example.test/updated";
+  await expect(heading).toHaveText(view.job.sources[0]);
   desktop.state.jobs = [];
   await expect(heading).toHaveText("Imported files");
 });
