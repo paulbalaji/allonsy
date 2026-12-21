@@ -31,16 +31,7 @@ const Document = struct {
 /// Playback data is local to this state directory. Older releases can still read
 /// and write the original state and backup documents.
 pub fn load(store: state.Store, allocator: std.mem.Allocator) !std.ArrayList(Entry) {
-    const file = store.directory.openFile(file_name, .{}) catch |err| switch (err) {
-        error.FileNotFound => return .empty,
-        else => return err,
-    };
-    defer file.close();
-    var buffer: [4096]u8 = undefined;
-    var reader = file.reader(&buffer);
-    var json = std.json.Reader.init(allocator, &reader.interface);
-    defer json.deinit();
-    const document = try std.json.parseFromTokenSourceLeaky(Document, allocator, &json, .{});
+    const document = try store.loadDocument(allocator, file_name, Document) orelse return .empty;
     if (document.version != 1) return error.UnsupportedPlaybackVersion;
     return .fromOwnedSlice(document.entries);
 }
