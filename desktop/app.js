@@ -77,6 +77,13 @@ async function run(op, payload) {
   }
 }
 
+function sourcesChanged(jobs) {
+  return jobs.length !== snapshot.jobs.length || jobs.some(({ job }, i) => {
+    const previous = snapshot.jobs[i].job;
+    return job.id !== previous.id || job.sources[0] !== previous.sources[0];
+  });
+}
+
 async function refresh() {
   if (refreshing) return;
   refreshing = true;
@@ -88,7 +95,8 @@ async function refresh() {
     if (serialized === lastState && library === lastLibrary) return;
 
     // Source groups also depend on jobs, which can disappear without removing their files.
-    const updateLibrary = library !== lastLibrary || $("#library-group").value === "source";
+    const updateLibrary = library !== lastLibrary ||
+      ($("#library-group").value === "source" && sourcesChanged(data.jobs));
     lastState = serialized;
     lastLibrary = library;
     snapshot = data;
