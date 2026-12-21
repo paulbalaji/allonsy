@@ -987,7 +987,7 @@ pub const App = struct {
         playback: ?[]playback.Entry = null,
     };
     const SavedSubscription = struct { subscription: state.Subscription, archive: ?[]const u8 = null };
-    const PlaybackTarget = struct { original: []const u8, media: ?state.Media };
+    const PlaybackTarget = struct { original: []const u8, media_index: ?usize };
     const PlaybackTargets = std.AutoHashMapUnmanaged(u64, PlaybackTarget);
 
     const MovedRoot = struct {
@@ -1092,17 +1092,22 @@ pub const App = struct {
 
     fn collectBackupPlayback(self: App, media: []const state.Media) ![]playback.Entry {
         const entries = try playback.load(self.store, self.allocator);
-        var catalog: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
+        if (entries.items.len == 0) return &.{};
+        var catalog: std.AutoHashMapUnmanaged(u64, ?[]const u8) = .empty;
         defer catalog.deinit(self.allocator);
-        for (media) |item| try catalog.put(self.allocator, item.id, item.path);
-        var result: std.ArrayList(playback.Entry) = .empty;
+        for (entries.items) |item| try catalog.put(self.allocator, item.id, null);
+        for (media) |item| {
+            if (catalog.getPtr(item.id)) |path| path.* = item.path;
+        }
+        var count: usize = 0;
         for (entries.items) |item| {
-            const path = catalog.get(item.id) orelse continue;
+            const path = catalog.get(item.id).? orelse continue;
             if (!eq(u8, path, item.path)) continue;
             try playback.validate(item);
-            try result.append(self.allocator, item);
+            entries.items[count] = item;
+            count += 1;
         }
-        return result.toOwnedSlice(self.allocator);
+        return entries.items[0..count];
     }
 
     pub fn restoreMovedBackup(self: App, filename: []const u8, old: []const u8, new: []const u8) !void {
@@ -1145,15 +1150,15 @@ pub const App = struct {
                 try data.profiles.append(self.allocator, incoming);
             }
         }
-        var target_paths: std.StringHashMapUnmanaged(state.Media) = .empty;
+        var target_paths: std.StringHashMapUnmanaged(usize) = .empty;
         defer target_paths.deinit(self.allocator);
         var playback_targets: PlaybackTargets = .empty;
         defer playback_targets.deinit(self.allocator);
         const has_playback = if (payload.playback) |entries| entries.len != 0 else false;
         var moved = false;
-        for (data.media.items) |item| {
+        for (data.media.items, 0..) |item, index| {
             const key = try backupPathKey(self.allocator, item.path, move != null);
-            _ = try target_paths.getOrPutValue(self.allocator, key, item);
+            _ = try target_paths.getOrPutValue(self.allocator, key, index);
         }
         for (payload.media) |item| {
             var incoming = item;
@@ -1163,23 +1168,24 @@ pub const App = struct {
                     moved = true;
                 }
             }
-            const absolute = fs.path.isAbsolute(incoming.path);
-            if (absolute) {
+            var media_index: ?usize = null;
+            if (fs.path.isAbsolute(incoming.path)) {
                 const key = try backupPathKey(self.allocator, incoming.path, move != null);
                 const target = try target_paths.getOrPut(self.allocator, key);
                 if (!target.found_existing) {
                     incoming.id = try data.allocateId();
                     incoming.job_id = null;
                     try data.media.append(self.allocator, incoming);
-                    target.value_ptr.* = incoming;
-                } else incoming = target.value_ptr.*;
+                    target.value_ptr.* = data.media.items.len - 1;
+                }
+                media_index = target.value_ptr.*;
             }
             if (has_playback) {
                 const target = try playback_targets.getOrPut(self.allocator, item.id);
                 if (target.found_existing) return error.InvalidBackupPlayback;
                 target.value_ptr.* = .{
                     .original = item.path,
-                    .media = if (absolute) incoming else null,
+                    .media_index = media_index,
                 };
             }
         }
@@ -1195,7 +1201,7 @@ pub const App = struct {
             try data.subscriptions.append(self.allocator, entry);
         }
         const restored_playback = if (payload.playback) |entries|
-            try self.restoreBackupPlayback(entries, playback_targets)
+            try self.restoreBackupPlayback(entries, &playback_targets, data.media.items)
         else
             null;
         try self.store.save(data);
@@ -1216,22 +1222,21 @@ pub const App = struct {
     fn restoreBackupPlayback(
         self: App,
         incoming: []playback.Entry,
-        targets: PlaybackTargets,
+        targets: *PlaybackTargets,
+        media_items: []const state.Media,
     ) !?[]playback.Entry {
         if (incoming.len == 0) return null;
         var local = try playback.load(self.store, self.allocator);
         var local_indices: std.AutoHashMapUnmanaged(u64, usize) = .empty;
         defer local_indices.deinit(self.allocator);
         for (local.items, 0..) |item, index| try local_indices.put(self.allocator, item.id, index);
-        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        defer seen.deinit(self.allocator);
         var changed = false;
         for (incoming) |item| {
             try playback.validate(item);
-            const target = targets.get(item.id) orelse return error.InvalidBackupPlayback;
+            // Consume each ID once, including entries with no usable local path.
+            const target = (targets.fetchRemove(item.id) orelse return error.InvalidBackupPlayback).value;
             if (!eq(u8, target.original, item.path)) return error.InvalidBackupPlayback;
-            if ((try seen.getOrPut(self.allocator, item.id)).found_existing) return error.InvalidBackupPlayback;
-            const media = target.media orelse continue;
+            const media = media_items[target.media_index orelse continue];
             var remapped = item;
             remapped.id = media.id;
             remapped.path = media.path;

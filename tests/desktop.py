@@ -224,6 +224,9 @@ def main():
         broken.write_text(json.dumps(dict(carried, playback=entries)), encoding="utf-8")
         assert not request("backup_restore", source=str(broken))["ok"]
         assert request("snapshot")["data"]["media"] == []
+        broken.write_text(json.dumps(dict(carried, playback=carried["playback"] * 2)), encoding="utf-8")
+        assert not request("backup_restore", source=str(broken))["ok"]
+        assert request("snapshot")["data"]["media"] == []
         env["XDG_STATE_HOME"] = str(Path(directory) / "restored-moved")
         moved = Path(directory) / "Relocated library"
         moved.mkdir()
@@ -294,6 +297,9 @@ def main():
         hits = json.loads(run_cli("library", "bookmarks", "note"))
         assert [hit["id"] for hit in hits] == [4, 1]
         assert request("library_search_bookmarks", source="note")["data"] == hits
+        filtered = state.parent / "filtered.json"
+        run_cli("backup", "save-portable", str(filtered))
+        assert [item["id"] for item in json.loads(filtered.read_text(encoding="utf-8"))["playback"]] == [4, 1]
         print("Desktop engine and CLI share queue, profiles, subscriptions, and library")
 
 
