@@ -11,15 +11,15 @@ See the [Allonsy website](https://allonsy.download/) for the desktop and CLI wal
 
 ### Open the desktop app
 
-Download Allonsy for your computer. The [release page](https://github.com/paulbalaji/allonsy/releases/tag/v3.5.1)
+Download Allonsy for your computer. The [release page](https://github.com/paulbalaji/allonsy/releases/tag/v3.5.2)
 also has portable desktop and CLI archives and SHA-256 checksums.
 
 | Platform | Download | Install |
 | --- | --- | --- |
-| macOS Apple Silicon | [Disk image](https://github.com/paulbalaji/allonsy/releases/download/v3.5.1/allonsy-macos-arm64.dmg) | Open the disk image and drag Allonsy into Applications |
-| macOS Intel | [Disk image](https://github.com/paulbalaji/allonsy/releases/download/v3.5.1/allonsy-macos-x86_64.dmg) | Open the disk image and drag Allonsy into Applications |
-| Windows x64 | [Installer](https://github.com/paulbalaji/allonsy/releases/download/v3.5.1/allonsy-windows-x86_64-setup.exe) | Run Setup, then open Allonsy from Start. Setup installs WebView2 when needed |
-| Linux x86-64 | [Archive](https://github.com/paulbalaji/allonsy/releases/download/v3.5.1/allonsy-linux-x86_64.tar.gz) | Extract the archive, install WebKitGTK 4.1 (2.40 or later), then open `Allonsy/Allonsy` |
+| macOS Apple Silicon | [Disk image](https://github.com/paulbalaji/allonsy/releases/download/v3.5.2/allonsy-macos-arm64.dmg) | Open the disk image and drag Allonsy into Applications |
+| macOS Intel | [Disk image](https://github.com/paulbalaji/allonsy/releases/download/v3.5.2/allonsy-macos-x86_64.dmg) | Open the disk image and drag Allonsy into Applications |
+| Windows x64 | [Installer](https://github.com/paulbalaji/allonsy/releases/download/v3.5.2/allonsy-windows-x86_64-setup.exe) | Run Setup, then open Allonsy from Start. Setup installs WebView2 when needed |
+| Linux x86-64 | [Archive](https://github.com/paulbalaji/allonsy/releases/download/v3.5.2/allonsy-linux-x86_64.tar.gz) | Extract the archive, install WebKitGTK 4.1 (2.40 or later), then open `Allonsy/Allonsy` |
 
 Allonsy 3.5 for macOS 11 or later includes yt-dlp, FFmpeg, ffprobe, and Deno.
 Open the app and paste a URL to get started. To pick up extractor fixes between
