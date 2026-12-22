@@ -145,18 +145,32 @@ pub const Store = struct {
 
     /// The caller owns the state lock and the arena that backs the returned state.
     pub fn load(self: Store, arena: std.mem.Allocator) !State {
-        const file = self.directory.openFile(state_file, .{}) catch |err| switch (err) {
-            error.FileNotFound => return .{},
+        const document = try self.loadDocument(arena, state_file, Document) orelse return .{};
+        return document.toState();
+    }
+
+    /// Parsed strings may borrow the input bytes from the caller's arena.
+    pub fn loadDocument(self: Store, arena: std.mem.Allocator, filename: []const u8, comptime T: type) !?T {
+        const file = self.directory.openFile(filename, .{}) catch |err| switch (err) {
+            error.FileNotFound => return null,
             else => return err,
         };
         defer file.close();
 
+        // Borrow only when the entire document fits within the JSON token limit.
+        // Larger files must stream so the scanner enforces the limit per value.
+        const size = try file.getEndPos();
+        if (size <= std.json.default_max_value_len) {
+            const bytes = try arena.alloc(u8, @intCast(size));
+            var input = file.reader(&.{});
+            try input.interface.readSliceAll(bytes);
+            return try std.json.parseFromSliceLeaky(T, arena, bytes, .{});
+        }
         var buffer: [4096]u8 = undefined;
-        var file_reader = file.reader(&buffer);
-        var json_reader = std.json.Reader.init(arena, &file_reader.interface);
-        defer json_reader.deinit();
-        const document = try std.json.parseFromTokenSourceLeaky(Document, arena, &json_reader, .{});
-        return document.toState();
+        var reader = file.reader(&buffer);
+        var json = std.json.Reader.init(arena, &reader.interface);
+        defer json.deinit();
+        return try std.json.parseFromTokenSourceLeaky(T, arena, &json, .{});
     }
 
     /// Publish a complete state snapshot while holding the state lock.
@@ -281,6 +295,29 @@ test "unknown versions and invalid identifiers fail without rewriting state" {
     try std.testing.expectError(error.InvalidStateId, store.load(allocator));
     var at_limit: State = .{ .next_id = std.math.maxInt(u64) };
     try std.testing.expectError(error.StateIdExhausted, at_limit.allocateId());
+}
+
+test "large documents still enforce the JSON limit per string" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    const store = Store{ .path = ".", .directory = temporary.dir };
+    const guard = try store.lock();
+    defer guard.close();
+
+    const notes = try allocator.alloc(u8, std.json.default_max_value_len + 1);
+    @memset(notes, 'x');
+    var data: State = .{ .next_id = 2 };
+    try data.media.append(allocator, .{ .id = 1, .path = "video.mkv", .notes = notes[1..] });
+    try store.save(data);
+    const loaded = try store.load(allocator);
+    try std.testing.expectEqualStrings(notes[1..], loaded.media.items[0].notes.?);
+
+    data.media.items[0].notes = notes;
+    try store.save(data);
+    try std.testing.expectError(error.ValueTooLong, store.load(allocator));
 }
 
 test "runner and state locks serialize independently and release on close" {
