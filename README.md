@@ -434,6 +434,18 @@ python3 -m http.server 8765 --bind 127.0.0.1 --directory site/dist
 
 Open `http://127.0.0.1:8765` in a browser.
 
+### Website redirect
+
+`allonsy.pbio.xyz` permanently redirects to `https://allonsy.download` and
+preserves the path and query string. The redirect deploys separately from
+the landing page. To update it with an authenticated Cloudflare CLI, run
+
+```shell
+cd site/redirect
+npx cf@1.1.0 deploy public
+bash check.sh
+```
+
 ## Playback
 
 The output is designed to preserve source quality rather than maximize Apple
